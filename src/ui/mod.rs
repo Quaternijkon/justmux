@@ -1,5 +1,7 @@
 //! Small, tmux-agnostic Ratatui widgets used by JustMux.
 
+mod command_drawer;
+pub use command_drawer::{CommandPopupLayout, render_command_drawer, render_command_popup};
 mod controller;
 pub use controller::*;
 mod desktop;
@@ -729,6 +731,8 @@ pub struct WorkspaceHomeLayout {
     pub menubar_hits: Vec<(Rect, MenubarItem)>,
     pub sash_hits: Vec<(Rect, SashId)>,
     pub preview_layout: PreviewCardLayout,
+    pub command_popup: CommandPopupLayout,
+    pub composer_area: Rect,
 }
 
 /// Report whether [`render_home_studio`] renders the Hydra emblem for `area` and `mode`.
@@ -1257,6 +1261,19 @@ pub fn render_workspace_home(
     input: &TextInput,
     spec: WorkspaceHomeSpec<'_>,
     theme: Theme,
+    render_matrix: impl FnMut(&mut Frame<'_>, Rect),
+) -> WorkspaceHomeLayout {
+    let target = spec.details.session;
+    render_workspace_home_target(frame, area, input, spec, theme, target, render_matrix)
+}
+
+pub(crate) fn render_workspace_home_target(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    input: &TextInput,
+    spec: WorkspaceHomeSpec<'_>,
+    theme: Theme,
+    target: Option<&str>,
     mut render_matrix: impl FnMut(&mut Frame<'_>, Rect),
 ) -> WorkspaceHomeLayout {
     if area.width == 0 || area.height == 0 {
@@ -1316,7 +1333,7 @@ pub fn render_workspace_home(
             theme,
         );
         render_workspace_footer(frame, footer, spec.details.status, theme);
-        render_home_drawers(
+        let command_popup = render_home_drawers(
             frame,
             composer,
             HomeDrawerData {
@@ -1324,6 +1341,7 @@ pub fn render_workspace_home(
                 popup_selected: spec.popup_selected,
                 mentions: spec.mentions,
                 mention_selected: spec.mention_selected,
+                target,
             },
             theme,
         );
@@ -1337,6 +1355,8 @@ pub fn render_workspace_home(
             menubar_hits: Vec::new(),
             sash_hits: Vec::new(),
             preview_layout: PreviewCardLayout::default(),
+            command_popup,
+            composer_area: composer,
         };
     }
 
@@ -1361,7 +1381,7 @@ pub fn render_workspace_home(
     );
     let menubar_hits = outer.menubar_hits;
 
-    let layout = if let Some(card_inner) = outer.card_inner {
+    let mut layout = if let Some(card_inner) = outer.card_inner {
         match plan_workspace_card_body(
             card_inner,
             spec.composer_mode,
@@ -1397,6 +1417,8 @@ pub fn render_workspace_home(
                     menubar_hits,
                     sash_hits: Vec::new(),
                     preview_layout: radar_preview,
+                    command_popup: CommandPopupLayout::default(),
+                    composer_area: outer.composer,
                 }
             }
             WorkspaceBodyPlan::SplitUpperLower {
@@ -1463,6 +1485,8 @@ pub fn render_workspace_home(
                     menubar_hits,
                     sash_hits,
                     preview_layout,
+                    command_popup: CommandPopupLayout::default(),
+                    composer_area: outer.composer,
                 }
             }
             WorkspaceBodyPlan::CompactWithPreview {
@@ -1491,6 +1515,8 @@ pub fn render_workspace_home(
                     menubar_hits,
                     sash_hits: Vec::new(),
                     preview_layout,
+                    command_popup: CommandPopupLayout::default(),
+                    composer_area: outer.composer,
                 }
             }
             WorkspaceBodyPlan::MatrixOnly {
@@ -1515,6 +1541,8 @@ pub fn render_workspace_home(
                     menubar_hits,
                     sash_hits: Vec::new(),
                     preview_layout: PreviewCardLayout::default(),
+                    command_popup: CommandPopupLayout::default(),
+                    composer_area: outer.composer,
                 }
             }
         }
@@ -1599,7 +1627,8 @@ pub fn render_workspace_home(
         width: outer.composer.width,
         height: 1,
     };
-    render_home_drawers(
+    layout.composer_area = outer.composer;
+    layout.command_popup = render_home_drawers(
         frame,
         drawer_anchor,
         HomeDrawerData {
@@ -1607,6 +1636,7 @@ pub fn render_workspace_home(
             popup_selected: spec.popup_selected,
             mentions: spec.mentions,
             mention_selected: spec.mention_selected,
+            target,
         },
         theme,
     );
@@ -1626,6 +1656,7 @@ struct HomeDrawerData<'a> {
     popup_selected: usize,
     mentions: &'a [MentionItem<'a>],
     mention_selected: usize,
+    target: Option<&'a str>,
 }
 
 fn render_bordered_composer_box(
@@ -1690,11 +1721,27 @@ fn render_home_drawers(
     anchor: Rect,
     data: HomeDrawerData<'_>,
     theme: Theme,
-) {
+) -> CommandPopupLayout {
     if !data.popup.is_empty() {
-        render_command_popup(frame, anchor, data.popup, data.popup_selected, theme);
-    } else if !data.mentions.is_empty() {
-        render_mention_popup(frame, anchor, data.mentions, data.mention_selected, theme);
+        render_command_drawer(
+            frame,
+            anchor,
+            data.popup,
+            data.popup_selected,
+            data.target,
+            theme,
+        )
+    } else {
+        if !data.mentions.is_empty() {
+            return render_mention_popup(
+                frame,
+                anchor,
+                data.mentions,
+                data.mention_selected,
+                theme,
+            );
+        }
+        CommandPopupLayout::default()
     }
 }
 
@@ -1705,6 +1752,14 @@ pub struct PathCompletionItem<'a> {
     pub is_symlink: bool,
 }
 
+/// Actual reading position and viewport measured after wrapping the help document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HelpScroll {
+    pub offset: u16,
+    pub max_offset: u16,
+    pub page_rows: u16,
+}
+
 /// Result geometry and interaction metadata returned by [`render_workspace_subview`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkspaceSubviewLayout {
@@ -1712,6 +1767,8 @@ pub struct WorkspaceSubviewLayout {
     pub preview_area: Option<Rect>,
     pub hydra_rendered: bool,
     pub confirm_scroll: u16,
+    pub help_scroll: Option<HelpScroll>,
+    pub snapshot_scroll: Option<usize>,
     pub dual_form_field_hits: [Option<Rect>; 2],
     pub split_slot_hits: Vec<(Rect, usize)>,
     pub split_toolbar_hits: Vec<(Rect, SplitToolbarButton)>,
@@ -1739,6 +1796,9 @@ pub enum SubviewContent<'a> {
     },
     #[default]
     Help,
+    HelpScrolled {
+        scroll: u16,
+    },
     Picker {
         title: &'a str,
         query: &'a TextInput,
@@ -1817,7 +1877,7 @@ impl SubviewContent<'_> {
         match self {
             Self::Config { .. } => (theme.tr("CONFIG", "设置"), theme.accent),
             Self::Theme { .. } => (theme.tr("THEME", "主题"), theme.accent),
-            Self::Help => (theme.tr("HELP", "帮助"), theme.accent),
+            Self::Help | Self::HelpScrolled { .. } => (theme.tr("HELP", "帮助"), theme.accent),
             Self::Picker { title, .. } => {
                 let badge = if title.eq_ignore_ascii_case("Panes") || *title == "窗格列表" {
                     theme.tr("PANES", "窗格")
@@ -1868,11 +1928,11 @@ impl SubviewContent<'_> {
                     "↑↓ Live Preview · Enter Apply · s Save to config.toml · Esc Revert"
                 }
             }
-            Self::Help => {
+            Self::Help | Self::HelpScrolled { .. } => {
                 if zh {
-                    "PgUp / PgDn 滚动预览 · Tab 切换操作 · Esc 返回"
+                    "↑↓ / PgUp / PgDn 滚动帮助 · Home / End 首尾 · Esc 返回"
                 } else {
-                    "PgUp / PgDn Scroll Preview · Tab Switch Actions · Esc Back"
+                    "↑↓ / PgUp / PgDn Scroll Help · Home / End · Esc Back"
                 }
             }
             Self::Picker { .. } => {
@@ -1891,9 +1951,9 @@ impl SubviewContent<'_> {
             }
             Self::Split(..) => {
                 if zh {
-                    "1-4/Tab 选窗格 · h/v 分屏 · t 翻转 · x 移除 · r 重置 · ↑↓ 选窗口 · Space 交换 · Enter 进入 · Esc 返回"
+                    "1-4/Tab 选窗格 · h/v 分屏 · t 翻转 · x 移除 · r 重置 · ↑↓ 选窗口 · Space 交换/放置 · Enter 进入 · Esc 返回"
                 } else {
-                    "1-4/Tab Pane · h/v Split · t Flip · x Del · r Reset · ↑↓ Window · Space Swap · Enter Launch · Esc Back"
+                    "1-4/Tab Pane · h/v Split · t Flip · x Del · r Reset · ↑↓ Window · Space Swap/Add · Enter Launch · Esc Back"
                 }
             }
             Self::LayoutStudio(_) => {
@@ -1905,9 +1965,9 @@ impl SubviewContent<'_> {
             }
             Self::Expose(_) => {
                 if zh {
-                    "↑↓←→ 选择窗口 · Enter 附着 · i 直控输入 · n/p 翻页 · 拖拽边缘分屏 · Esc 返回"
+                    "/ 命令 · Space 速览 · Enter 进入 · i 直控 · n/p 翻页 · 拖到边缘预演 · Esc 返回"
                 } else {
-                    "↑↓←→ Select · Enter Attach · i Live Input · n/p Page · Drag Edge to Dock · Esc Back"
+                    "/ Commands · Space Quick Look · Enter Attach · i Live Input · n/p Page · Drag to Dock · Esc Back"
                 }
             }
             Self::Clients(_) => {
@@ -1922,6 +1982,13 @@ impl SubviewContent<'_> {
                     "↑↓ 选择缓冲区 · Enter 粘贴 · y 复制 · n 新建 · x 删除 · PgUp/PgDn 预览 · Esc 返回"
                 } else {
                     "↑↓ Select · Enter Paste · y Copy · n New · x Delete · PgUp/PgDn Preview · Esc Back"
+                }
+            }
+            Self::Snapshots(view) if view.pending_delete => {
+                if zh {
+                    "Enter 确认删除 · ↑↓ 取消 · Esc 返回"
+                } else {
+                    "Enter Confirm deletion · ↑↓ Cancel · Esc Back"
                 }
             }
             Self::Snapshots(_) => {
@@ -2071,6 +2138,10 @@ fn render_compact_subview_fallback(
             active,
         } => render_theme_picker(frame, area, presets, *selected, *active, theme),
         SubviewContent::Help => render_help(frame, area, theme),
+        SubviewContent::HelpScrolled { scroll } => {
+            layout =
+                render_subview_help_scrolled(frame, area, 0, EmblemMode::Static, theme, *scroll);
+        }
         SubviewContent::Picker {
             title,
             query,
@@ -2281,6 +2352,14 @@ fn render_subview_card_body(
         SubviewContent::Help => {
             render_subview_help(frame, card_inner, spec.emblem_step, spec.emblem_mode, theme)
         }
+        SubviewContent::HelpScrolled { scroll } => render_subview_help_scrolled(
+            frame,
+            card_inner,
+            spec.emblem_step,
+            spec.emblem_mode,
+            theme,
+            *scroll,
+        ),
         SubviewContent::Picker {
             title,
             rows,
@@ -6740,6 +6819,17 @@ fn render_subview_help(
     emblem_mode: EmblemMode,
     theme: Theme,
 ) -> WorkspaceSubviewLayout {
+    render_subview_help_scrolled(frame, card_inner, emblem_step, emblem_mode, theme, 0)
+}
+
+fn render_subview_help_scrolled(
+    frame: &mut Frame<'_>,
+    card_inner: Rect,
+    emblem_step: usize,
+    emblem_mode: EmblemMode,
+    theme: Theme,
+    scroll: u16,
+) -> WorkspaceSubviewLayout {
     let cmd_style = theme.style(theme.success).add_modifier(Modifier::BOLD);
     let sec_style = theme.style(theme.secondary).add_modifier(Modifier::BOLD);
     let accent_style = theme.style(theme.accent).add_modifier(Modifier::BOLD);
@@ -6925,19 +7015,16 @@ fn render_subview_help(
                 ]));
             }
         } else {
-            for (lc, ld, rc, _) in command_rows {
-                let pad = 10_usize.saturating_sub(lc.width()).max(1);
-                lines.push(Line::from(vec![
-                    Span::styled(lc, cmd_style),
-                    Span::raw(" ".repeat(pad)),
-                    Span::styled(
-                        truncate_to_width(
-                            &format!("{ld} · {rc}"),
-                            usize::from(width).saturating_sub(10),
-                        ),
-                        text_style,
-                    ),
-                ]));
+            for right_column in [false, true] {
+                for (lc, ld, rc, rd) in command_rows {
+                    let (command, description) = if right_column { (rc, rd) } else { (lc, ld) };
+                    let pad = 10_usize.saturating_sub(command.width()).max(1);
+                    lines.push(Line::from(vec![
+                        Span::styled(command, cmd_style),
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(description, text_style),
+                    ]));
+                }
             }
         }
         lines.push(Line::from(vec![
@@ -6963,10 +7050,11 @@ fn render_subview_help(
         } else {
             split_subview_bands(card_inner, 10, true)
         };
-        frame.render_widget(
-            Paragraph::new(build_command_lines(upper_band.width)),
-            upper_band,
-        );
+        let command_lines =
+            help_wrapped_lines(build_command_lines(upper_band.width), upper_band.width);
+        let command_max = help_max_scroll(command_lines.len(), upper_band);
+        let commands = Paragraph::new(command_lines);
+        frame.render_widget(commands.scroll((scroll.min(command_max), 0)), upper_band);
         render_horizontal_divider_line(frame, rule_area, theme);
         let (left_band, hydra_box) = split_lower_band_for_hydra(lower_band);
         let nav_rows = if zh {
@@ -7017,52 +7105,113 @@ fn render_subview_help(
             sec_style,
         ))];
         for (k, desc) in nav_rows {
-            if nav_lines.len() >= usize::from(left_band.height) {
-                break;
-            }
             let adapted_k = theme.adapt(k.trim_end());
             let pad = 11_usize.saturating_sub(adapted_k.width()) + 1;
-            let avail = usize::from(left_band.width).saturating_sub(adapted_k.width() + pad);
             let mut row_spans = styled_key_hint_spans(&adapted_k, muted, theme);
             row_spans.push(Span::raw(" ".repeat(pad)));
-            row_spans.extend(styled_key_hint_spans(
-                &truncate_to_width(&theme.adapt(desc), avail),
-                text_style,
-                theme,
-            ));
+            row_spans.extend(styled_key_hint_spans(&theme.adapt(desc), text_style, theme));
             nav_lines.push(Line::from(row_spans));
         }
-        frame.render_widget(Paragraph::new(nav_lines), left_band);
+        let nav_lines = help_wrapped_lines(nav_lines, left_band.width);
+        let navigation_max = help_max_scroll(nav_lines.len(), left_band);
+        let navigation = Paragraph::new(nav_lines);
+        frame.render_widget(
+            navigation.scroll((scroll.min(navigation_max), 0)),
+            left_band,
+        );
         let hydra_rendered =
             render_hydra_emblem_if_some(frame, hydra_box, emblem_step, emblem_mode, theme);
         return WorkspaceSubviewLayout {
             hydra_rendered,
+            help_scroll: Some(HelpScroll {
+                offset: scroll.min(command_max.max(navigation_max)),
+                max_offset: command_max.max(navigation_max),
+                page_rows: upper_band.height.min(left_band.height).max(1),
+            }),
             ..WorkspaceSubviewLayout::default()
         };
     }
 
     let mut lines = build_command_lines(card_inner.width);
-    if usize::from(card_inner.height) > lines.len() {
-        let mut key_spans = vec![Span::styled(
-            if zh { "快捷键    " } else { "Keys      " },
-            muted,
-        )];
-        key_spans.extend(styled_key_hint_spans(
-            &truncate_to_width(
-                &theme.adapt(if zh {
-                    "Tab 切换操作 · f 搜索 · y 复制 · PgUp / PgDn 滚动预览 · Esc 返回"
-                } else {
-                    "Tab actions · f search · y copy · PgUp / PgDn preview scroll · Esc back"
-                }),
-                usize::from(card_inner.width).saturating_sub(10),
-            ),
-            muted,
-            theme,
-        ));
-        lines.push(Line::from(key_spans));
+    lines.push(styled_key_hint_line(
+        theme.tr(
+            "Tab actions · f search · y copy · [/] panes · PgUp / PgDn preview scroll",
+            "Tab 切换操作 · f 搜索 · y 复制 · [/] 切窗格 · PgUp / PgDn 滚动预览",
+        ),
+        muted,
+        theme,
+    ));
+    lines.push(styled_key_hint_line(
+        theme.tr(
+            "1-9 workspace · Shift+Tab home mode · Ctrl+T theme · Esc back",
+            "1-9 工作区 · Shift+Tab 首页模式 · Ctrl+T 主题 · Esc 返回",
+        ),
+        muted,
+        theme,
+    ));
+    let [body, footer] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(card_inner);
+    let lines = help_wrapped_lines(lines, body.width);
+    let max_offset = help_max_scroll(lines.len(), body);
+    let document = Paragraph::new(lines);
+    let offset = scroll.min(max_offset);
+    frame.render_widget(document.scroll((offset, 0)), body);
+    frame.render_widget(
+        Paragraph::new(theme.adapt(&format!(
+            "{}  {}/{}",
+            theme.tr("↑↓ PgUp/PgDn Home/End · Esc", "↑↓ 翻页 Home/End · Esc"),
+            offset + 1,
+            max_offset + 1,
+        )))
+        .style(muted),
+        footer,
+    );
+    WorkspaceSubviewLayout {
+        help_scroll: Some(HelpScroll {
+            offset,
+            max_offset,
+            page_rows: body.height.max(1),
+        }),
+        ..WorkspaceSubviewLayout::default()
     }
-    frame.render_widget(Paragraph::new(lines), card_inner);
-    WorkspaceSubviewLayout::default()
+}
+
+fn help_max_scroll(line_count: usize, area: Rect) -> u16 {
+    line_count
+        .saturating_sub(usize::from(area.height))
+        .min(usize::from(u16::MAX)) as u16
+}
+
+fn help_wrapped_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    if width == 0 {
+        return Vec::new();
+    }
+    let mut wrapped = Vec::new();
+    for line in lines {
+        let mut row = Line::default().style(line.style);
+        let mut row_width = 0;
+        for span in line.spans {
+            for grapheme in span.content.graphemes(true) {
+                let grapheme_width = grapheme.width();
+                if row_width > 0 && row_width + grapheme_width > usize::from(width) {
+                    wrapped.push(row);
+                    row = Line::default().style(line.style);
+                    row_width = 0;
+                }
+                if let Some(last) = row.spans.last_mut()
+                    && last.style == span.style
+                {
+                    last.content.to_mut().push_str(grapheme);
+                } else {
+                    row.spans
+                        .push(Span::styled(grapheme.to_owned(), span.style));
+                }
+                row_width += grapheme_width;
+            }
+        }
+        wrapped.push(row);
+    }
+    wrapped
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8292,14 +8441,14 @@ fn render_workspace_footer(
     let zh = theme.language.is_zh() && !theme.ascii;
     let variants: [&str; 4] = if zh {
         [
-            "←→ 会话 · ↑↓ 窗口 · Enter 执行 · 输入 / 打开命令 · ? 帮助",
+            "输入 / 打开命令 · ←→ 会话 · ↑↓ 窗口 · Space 速览 · Enter 执行 · ? 帮助",
             "←→ 会话 · ↑↓ 窗口 · 输入 / 打开命令 · ? 帮助",
             "输入 / 打开命令 · ? 帮助",
             "输入 / 打开命令",
         ]
     } else {
         [
-            "←→ Session · ↑↓ Window · Enter Act · Type / for commands · ? Help",
+            "Type / for commands · ←→ Session · ↑↓ Window · Space Quick Look · Enter Act · ? Help",
             "←→ Session · ↑↓ Window · Type / for commands · ? Help",
             "Type / for commands · ? Help",
             "Type / for commands",
@@ -8403,6 +8552,7 @@ pub fn render_home_studio(
                 popup_selected: selected,
                 mentions: studio.mentions,
                 mention_selected: studio.mention_selected,
+                target: details.session,
             },
             theme,
         );
@@ -8459,12 +8609,13 @@ pub fn render_home_studio(
             popup_selected: selected,
             mentions: studio.mentions,
             mention_selected: studio.mention_selected,
+            target: details.session,
         },
         theme,
     );
 }
 
-fn render_composer_line(
+pub(crate) fn render_composer_line(
     frame: &mut Frame<'_>,
     area: Rect,
     input: &TextInput,
@@ -9663,130 +9814,6 @@ fn command_group_badge(name: &str, theme: Theme) -> (&'static str, Color) {
     }
 }
 
-pub fn render_command_popup(
-    frame: &mut Frame<'_>,
-    anchor: Rect,
-    items: &[CommandItem<'_>],
-    selected: usize,
-    theme: Theme,
-) {
-    // Inline viewports can start below existing shell output. Measure the
-    // available rows relative to that viewport, rather than the screen top.
-    let available = anchor.y.saturating_sub(frame.area().y);
-    let h = (items.len() as u16 + 2).min(available);
-    if h == 0 {
-        return;
-    }
-    let area = Rect {
-        x: anchor.x,
-        y: anchor.y.saturating_sub(h),
-        width: anchor.width.min(80),
-        height: h,
-    };
-    frame.render_widget(Clear, area);
-    let label_width = |item: &CommandItem<'_>| {
-        1 + item.name.len() + item.alias.map_or(0, |alias| 2 + alias.len())
-    };
-    let name_column = items
-        .iter()
-        .map(label_width)
-        .max()
-        .map_or(13, |width| 13.max(width + 2));
-    let show_groups = area.width >= 68;
-    let inner_width = usize::from(area.width);
-    let bg = theme.pill_bg();
-    let rows = items
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let is_selected = i == selected;
-            let style = if is_selected {
-                theme.selected_style()
-            } else {
-                theme.style(theme.text)
-            };
-            let match_style = if is_selected {
-                style.add_modifier(Modifier::UNDERLINED)
-            } else {
-                theme
-                    .style(theme.accent)
-                    .add_modifier(Modifier::UNDERLINED | Modifier::BOLD)
-            };
-            let mut spans = vec![Span::styled("/", style)];
-            if let Some(alias) = c.alias {
-                spans.push(Span::styled(c.name, style));
-                spans.push(Span::styled(" /", style));
-                spans.extend(highlighted_spans_with_match(
-                    alias,
-                    c.indices,
-                    style,
-                    match_style,
-                ));
-            } else {
-                spans.extend(highlighted_spans_with_match(
-                    c.name,
-                    c.indices,
-                    style,
-                    match_style,
-                ));
-            }
-            spans.push(Span::styled(
-                " ".repeat(name_column.saturating_sub(label_width(c))),
-                style,
-            ));
-            let desc_style = if is_selected {
-                theme.style(theme.text)
-            } else {
-                theme.style(theme.muted)
-            };
-            if show_groups {
-                let (group_label, group_color) = command_group_badge(c.name, theme);
-                let badge = format!(" {group_label} ");
-                let avail = inner_width.saturating_sub(name_column);
-                if avail > badge.width() + 2 {
-                    let desc =
-                        truncate_to_width(&theme.adapt(c.description), avail - badge.width() - 1);
-                    let gap = avail.saturating_sub(desc.width() + badge.width());
-                    spans.push(Span::styled(desc, desc_style));
-                    spans.push(Span::raw(" ".repeat(gap)));
-                    spans.push(pill_span(badge, group_color, bg, theme, false));
-                } else {
-                    spans.push(Span::styled(
-                        truncate_to_width(&theme.adapt(c.description), avail),
-                        desc_style,
-                    ));
-                }
-            } else {
-                spans.push(Span::styled(theme.adapt(c.description), desc_style));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect::<Vec<_>>();
-    let mut state = ListState::default();
-    if !items.is_empty() {
-        state.select(Some(selected.min(items.len() - 1)));
-    }
-    let mut block = Block::default()
-        .borders(Borders::TOP)
-        .border_style(theme.style(theme.muted));
-    if area.width >= 36 && !theme.ascii {
-        let mut title = vec![
-            Span::styled("─ ", theme.style(theme.muted)),
-            Span::styled(
-                theme.tr("✦ Commands", "✦ 命令面板"),
-                theme.style(theme.accent).add_modifier(Modifier::BOLD),
-            ),
-        ];
-        title.extend(styled_key_hint_spans(
-            " · ↑↓ Tab Enter ",
-            theme.style(theme.muted),
-            theme,
-        ));
-        block = block.title(Line::from(title));
-    }
-    frame.render_stateful_widget(List::new(rows).block(block), area, &mut state);
-}
-
 /// Upward-docking `@target` jump drawer matching the command popup chrome.
 pub fn render_mention_popup(
     frame: &mut Frame<'_>,
@@ -9794,14 +9821,14 @@ pub fn render_mention_popup(
     items: &[MentionItem<'_>],
     selected: usize,
     theme: Theme,
-) {
+) -> CommandPopupLayout {
     if items.is_empty() {
-        return;
+        return CommandPopupLayout::default();
     }
     let available = anchor.y.saturating_sub(frame.area().y);
     let h = (items.len() as u16 + 2).min(available);
     if h == 0 {
-        return;
+        return CommandPopupLayout::default();
     }
     let area = Rect {
         x: anchor.x,
@@ -9884,6 +9911,16 @@ pub fn render_mention_popup(
         block = block.title(Line::from(title));
     }
     frame.render_stateful_widget(List::new(rows).block(block), area, &mut state);
+    let rows = (0..area.height.saturating_sub(1))
+        .map(|y| {
+            (
+                Rect::new(area.x, area.y + 1 + y, area.width, 1),
+                state.offset() + usize::from(y),
+            )
+        })
+        .take_while(|(_, i)| *i < items.len())
+        .collect();
+    CommandPopupLayout { area, rows }
 }
 
 fn ansi_basic_color(index: u8) -> Color {

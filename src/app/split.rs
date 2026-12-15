@@ -106,6 +106,15 @@ pub struct SplitWindowOption {
     pub path: String,
 }
 
+/// Explicit source-pane choice before placing a multi-pane window in the draft.
+#[derive(Debug, Clone)]
+pub struct SplitPaneChoice {
+    pub window_id: WindowId,
+    pub panes: Vec<SplitPaneInfo>,
+    pub slot_id: SlotId,
+    pub add_adjacent: bool,
+}
+
 /// Full interactive state for the GUI-like 2x2 Split Studio subview.
 #[derive(Debug, Clone)]
 pub struct SplitStudio {
@@ -118,6 +127,8 @@ pub struct SplitStudio {
     pub next_slot_id: SlotId,
     pub selected_slot: SlotId,
     pub window_cursor: usize,
+    pub pane_choice: Option<Box<SplitPaneChoice>>,
+    pub chosen_panes: Vec<SplitPaneInfo>,
     pub window_options: Vec<SplitWindowOption>,
     pub editing_existing_panes: Vec<SplitPaneInfo>,
     pub previews: HashMap<WindowId, Vec<String>>,
@@ -932,6 +943,8 @@ impl SplitStudio {
             next_slot_id: 2,
             selected_slot: 1,
             window_cursor: 0,
+            pane_choice: None,
+            chosen_panes: Vec::new(),
             window_options,
             editing_existing_panes: Vec::new(),
             previews,
@@ -984,6 +997,8 @@ impl SplitStudio {
             next_slot_id,
             selected_slot,
             window_cursor: 0,
+            pane_choice: None,
+            chosen_panes: Vec::new(),
             window_options,
             editing_existing_panes: existing_panes,
             previews,
@@ -1061,6 +1076,7 @@ impl SplitStudio {
     pub fn pane_info(&self, pane_id: &PaneId) -> Option<&SplitPaneInfo> {
         self.editing_existing_panes
             .iter()
+            .chain(self.chosen_panes.iter())
             .find(|info| &info.id == pane_id)
     }
 
@@ -1181,11 +1197,21 @@ impl SplitStudio {
 
     /// Existing windows plus final `+ New shell` option row.
     pub fn total_window_rows(&self) -> usize {
-        self.window_options.len() + 1
+        self.pane_choice
+            .as_ref()
+            .map_or(self.window_options.len() + 1, |choice| choice.panes.len())
     }
 
     /// Resolve which fill corresponds to row `row` in the bottom window selector.
     pub fn fill_for_row(&self, row: usize) -> SplitSlotFill {
+        if let Some(choice) = &self.pane_choice {
+            return choice
+                .panes
+                .get(row)
+                .map_or(SplitSlotFill::NewShell, |pane| {
+                    SplitSlotFill::Pane(pane.id.clone())
+                });
+        }
         self.window_options
             .get(row)
             .map_or(SplitSlotFill::NewShell, |opt| {
@@ -1195,6 +1221,9 @@ impl SplitStudio {
 
     /// Point `window_cursor` to whatever fills `selected_slot`.
     pub fn sync_cursor_to_selected_slot(&mut self) {
+        if self.pane_choice.is_some() {
+            return;
+        }
         self.window_cursor = match self.root.slot_fill(self.selected_slot) {
             Some(SplitSlotFill::Window(wid)) => self
                 .window_options
@@ -1321,6 +1350,9 @@ impl SplitStudio {
         }
         let next = super::wrap_step(self.window_cursor, total, if up { -1 } else { 1 });
         self.window_cursor = next;
+        if self.pane_choice.is_some() || self.root.leaf_count() == 1 {
+            return;
+        }
         if matches!(
             self.root.slot_fill(self.selected_slot),
             Some(SplitSlotFill::Pane(_))

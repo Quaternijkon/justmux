@@ -698,6 +698,7 @@ fn controller_buffers_and_snapshots_views_render_split_previews_and_hits() {
                 frame.area(),
                 &WorkspaceSubviewSpec {
                     content: SubviewContent::Snapshots(SnapshotsView {
+                        pending_delete: false,
                         snapshots: &snapshots,
                         selected: 0,
                         tree_preview: &tree,
@@ -1187,6 +1188,7 @@ fn desktop_expose_mission_control_renders_grid_sparklines_controls_pip_and_dock(
     let s1 = [0_u8, 1, 2, 1, 0, 1];
     let tiles = vec![
         ExposeTileView {
+            marked: false,
             index: 0,
             session_name: "api",
             window_index: 0,
@@ -1202,6 +1204,7 @@ fn desktop_expose_mission_control_renders_grid_sparklines_controls_pip_and_dock(
             dock_highlight: None,
         },
         ExposeTileView {
+            marked: false,
             index: 1,
             session_name: "api",
             window_index: 1,
@@ -1220,6 +1223,7 @@ fn desktop_expose_mission_control_renders_grid_sparklines_controls_pip_and_dock(
             dock_highlight: Some(DockZone::Left),
         },
         ExposeTileView {
+            marked: false,
             index: 2,
             session_name: "ops",
             window_index: 0,
@@ -1238,6 +1242,7 @@ fn desktop_expose_mission_control_renders_grid_sparklines_controls_pip_and_dock(
             dock_highlight: None,
         },
         ExposeTileView {
+            marked: false,
             index: 3,
             session_name: "ops",
             window_index: 1,
@@ -1254,6 +1259,7 @@ fn desktop_expose_mission_control_renders_grid_sparklines_controls_pip_and_dock(
         },
     ];
     let expose = ExposeView {
+        marked_count: 0,
         tiles: &tiles,
         selected: 0,
         page: 0,
@@ -1634,6 +1640,9 @@ fn desktop_preview_scrollbar_selection_and_split_sash_render_in_en_zh_ascii_no_c
         editing_existing: false,
         window_rows: &opts,
         window_cursor: 0,
+        candidate: None,
+        guide: &[],
+        choosing_pane: false,
         hovered_sash: Some(SashId::SplitNode(0)),
         dragging_sash: Some(SashId::SplitNode(0)),
         hovered_dock: Some((2, DockZone::Top)),

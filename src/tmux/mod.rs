@@ -94,6 +94,11 @@ pub trait Tmux {
     /// Windows of one session, or of every session when `session` is `None`.
     fn list_windows(&self, session: Option<&SessionId>) -> TmuxResult<Vec<Window>>;
 
+    /// Set a session's active window without switching an attached client to it.
+    fn select_window(&self, _session: &SessionId, _window: &WindowId) -> TmuxResult<()> {
+        Err(unsupported("select-window"))
+    }
+
     /// Create a window in `session` without changing any client's view.
     fn new_window(
         &self,
@@ -105,6 +110,48 @@ pub trait Tmux {
     fn rename_window(&self, id: &WindowId, new_name: &str) -> TmuxResult<()>;
 
     fn kill_window(&self, id: &WindowId) -> TmuxResult<()>;
+
+    /// Kill a window only while the selected session still links to it.
+    fn kill_window_link(&self, _session: &SessionId, _window: &WindowId) -> TmuxResult<()> {
+        Err(unsupported("kill-window"))
+    }
+
+    /// Remove a shared window's selected link, preserving the window's processes.
+    /// Must fail when this is the last link.
+    fn unlink_window_link(&self, _session: &SessionId, _window: &WindowId) -> TmuxResult<()> {
+        Err(unsupported("unlink-window"))
+    }
+
+    /// Move a specific session's link without choosing another link implicitly.
+    fn move_window_link(
+        &self,
+        _session: &SessionId,
+        _window: &WindowId,
+        _target_session: &SessionId,
+    ) -> TmuxResult<()> {
+        Err(unsupported("move-window"))
+    }
+
+    /// Swap the two selected session/window links.
+    fn swap_window_links(
+        &self,
+        _source_session: &SessionId,
+        _source: &WindowId,
+        _target_session: &SessionId,
+        _target: &WindowId,
+    ) -> TmuxResult<()> {
+        Err(unsupported("swap-window"))
+    }
+
+    /// Link a window after validating the selected source link still exists.
+    fn link_window_link(
+        &self,
+        _session: &SessionId,
+        _window: &WindowId,
+        _target_session: &SessionId,
+    ) -> TmuxResult<()> {
+        Err(unsupported("link-window"))
+    }
 
     /// Move `source` window into `target_session` (`move-window -d -s <src> -t <sess>:`).
     fn move_window(&self, _source: &WindowId, _target_session: &SessionId) -> TmuxResult<()> {

@@ -451,6 +451,35 @@ pub fn registry() -> &'static [SlashCommand] {
     COMMANDS
 }
 
+/// Chinese search terms and exact slash-command aliases. Keeping these separate
+/// from `SlashCommand::aliases` preserves the existing bare-input behavior.
+fn chinese_keywords(kind: CommandKind) -> &'static [&'static str] {
+    match kind {
+        CommandKind::Resume => &["恢复", "连接", "切换", "打开会话"],
+        CommandKind::New => &["新建", "新建会话", "创建会话"],
+        CommandKind::List => &["列表", "会话列表"],
+        CommandKind::Rename => &["重命名", "改名"],
+        CommandKind::Kill => &["关闭", "关闭窗口", "结束会话"],
+        CommandKind::Window => &["窗口", "管理窗口"],
+        CommandKind::Pane => &["窗格", "管理窗格"],
+        CommandKind::Split => &["分屏", "拆分"],
+        CommandKind::Layout => &["布局", "调整布局"],
+        CommandKind::Expose => &["全景", "全景墙", "预览"],
+        CommandKind::Clients => &["客户端", "管理客户端"],
+        CommandKind::Buffers => &["缓冲区", "剪贴板", "粘贴"],
+        CommandKind::Snapshot => &["快照", "保存布局", "恢复布局"],
+        CommandKind::Popup => &["浮窗", "临时终端"],
+        CommandKind::KillServer => &["关闭服务", "终止服务"],
+        CommandKind::Theme => &["主题", "配色"],
+        CommandKind::Config => &["设置", "配置"],
+        CommandKind::Update => &["更新", "升级"],
+        CommandKind::Help => &["帮助", "快捷键"],
+        CommandKind::Exit => &["分离", "分离会话", "退出会话"],
+        CommandKind::Quit => &["退出", "退出应用"],
+        CommandKind::Tribute(_) | CommandKind::MicroTribute(_) => &[],
+    }
+}
+
 /// A canonical command row, with matching positions in its name or alias.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandMatch {
@@ -465,7 +494,8 @@ pub fn popup_query(input: &str) -> Option<&str> {
     (!query.contains(char::is_whitespace)).then_some(query)
 }
 
-/// Match names and aliases once per command, keeping registry order on ties.
+/// Match canonical names, aliases, and Chinese keywords once per command.
+/// Descriptions provide additional discovery for queries containing Chinese.
 pub fn filter_commands(query: &str, matcher: &mut FuzzyMatcher) -> Vec<CommandMatch> {
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -505,7 +535,12 @@ pub fn filter_commands(query: &str, matcher: &mut FuzzyMatcher) -> Vec<CommandMa
     let mut rows = Vec::new();
     for (source_priority, order, command) in sources {
         let candidates = std::iter::once((command.name, None))
-            .chain(command.aliases.iter().map(|alias| (*alias, Some(*alias))));
+            .chain(command.aliases.iter().map(|alias| (*alias, Some(*alias))))
+            .chain(
+                chinese_keywords(command.kind)
+                    .iter()
+                    .map(|keyword| (*keyword, Some(*keyword))),
+            );
         let mut best = None;
         for (name, alias) in candidates {
             let Some(matched) = matcher.match_one(&query, name) else {
@@ -531,6 +566,25 @@ pub fn filter_commands(query: &str, matcher: &mut FuzzyMatcher) -> Vec<CommandMa
                         command,
                         alias,
                         indices: matched.indices,
+                    },
+                ));
+            }
+        }
+        if best.is_none() && !query.is_ascii() {
+            let description = description_for(command.kind, crate::ui::Language::Zh);
+            if let Some(matched) = matcher.match_one(&query, description) {
+                best = Some((
+                    (
+                        4,
+                        source_priority,
+                        0,
+                        std::cmp::Reverse(matched.score),
+                        order,
+                    ),
+                    CommandMatch {
+                        command,
+                        alias: None,
+                        indices: Vec::new(),
                     },
                 ));
             }
@@ -618,6 +672,16 @@ fn edit_distance(left: &str, right: &str) -> usize {
 impl std::error::Error for ParseError {}
 
 pub fn parse(input: &str) -> Result<ParsedCommand, ParseError> {
+    parse_with_keywords(input, true)
+}
+
+/// Parse an implicitly prefixed bare command using only the established names.
+/// Chinese session names remain resources unless the user explicitly types `/`.
+pub fn parse_bare(input: &str) -> Result<ParsedCommand, ParseError> {
+    parse_with_keywords(input, false)
+}
+
+fn parse_with_keywords(input: &str, chinese: bool) -> Result<ParsedCommand, ParseError> {
     let input = input.trim();
     if !input.starts_with('/') {
         return Err(ParseError::NotACommand);
@@ -635,7 +699,7 @@ pub fn parse(input: &str) -> Result<ParsedCommand, ParseError> {
         .iter()
         .chain(MERGED_COMMANDS.iter())
         .chain(SECRET_COMMANDS.iter())
-        .find(|c| c.matches(name))
+        .find(|c| c.matches(name) || (chinese && chinese_keywords(c.kind).contains(&name)))
         .map(|c| c.kind)
         .ok_or_else(|| ParseError::UnknownCommand(name.to_owned()))?;
     Ok(ParsedCommand {
@@ -797,6 +861,73 @@ mod tests {
                 .to_string()
                 .contains("Did you mean")
         );
+    }
+
+    #[test]
+    fn chinese_terms_find_commands_and_preserve_exact_slash_arguments() {
+        let mut matcher = FuzzyMatcher::new();
+        for (query, kind) in [
+            ("分屏", CommandKind::Split),
+            ("拆分", CommandKind::Split),
+            ("快照", CommandKind::Snapshot),
+            ("保存布局", CommandKind::Snapshot),
+            ("重命名", CommandKind::Rename),
+            ("改名", CommandKind::Rename),
+            ("退出", CommandKind::Quit),
+            ("退出会话", CommandKind::Exit),
+            ("关闭", CommandKind::Kill),
+        ] {
+            let rows = filter_commands(query, &mut matcher);
+            assert_eq!(rows[0].command.kind, kind, "{query}");
+            assert_eq!(rows[0].alias, Some(query));
+            let parsed =
+                parse(&format!("/{query} '@项目' '新名字'")).expect("exact Chinese slash command");
+            assert_eq!(parsed.command, kind);
+            assert_eq!(parsed.args, ["@项目", "新名字"]);
+            assert!(parse_bare(&format!("/{query}")).is_err(), "{query}");
+        }
+        let rows = filter_commands("可视化", &mut matcher);
+        assert!(
+            rows.iter()
+                .any(|row| row.command.kind == CommandKind::Split)
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.command.kind == CommandKind::Layout)
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.alias.is_none() && row.indices.is_empty())
+        );
+        assert!(filter_commands("完全不存在的命令", &mut matcher).is_empty());
+        assert!(
+            parse("/分").is_err(),
+            "partial terms must use the visible palette selection"
+        );
+        assert_eq!(parse_bare("/resume").unwrap().command, CommandKind::Resume);
+    }
+
+    #[test]
+    fn chinese_keywords_are_unique_and_leave_the_empty_palette_unchanged() {
+        let mut keywords = std::collections::HashSet::new();
+        for command in registry()
+            .iter()
+            .chain(MERGED_COMMANDS.iter())
+            .chain(SECRET_COMMANDS.iter())
+        {
+            for keyword in chinese_keywords(command.kind) {
+                assert!(keywords.insert(*keyword), "duplicate keyword {keyword}");
+            }
+        }
+        let mut matcher = FuzzyMatcher::new();
+        let rows = filter_commands("", &mut matcher);
+        assert_eq!(rows.len(), registry().len());
+        assert!(rows.iter().all(|row| row.alias.is_none()));
+        assert_eq!(
+            filter_commands("res", &mut matcher)[0].command.name,
+            "resume"
+        );
+        assert_eq!(filter_commands("win", &mut matcher).len(), 1);
     }
 
     #[test]

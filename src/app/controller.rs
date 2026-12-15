@@ -141,6 +141,11 @@ impl PreviewSearchState {
 #[derive(Debug, Clone)]
 pub(super) enum ConfirmTarget {
     Resource(Box<Resource>),
+    WindowLinks {
+        window: Box<Window>,
+        links: Vec<(SessionId, u32)>,
+        unlink: bool,
+    },
     KillServer,
 }
 
@@ -148,6 +153,7 @@ impl ConfirmTarget {
     pub fn summary(&self, lang: ui::Language) -> String {
         match self {
             Self::Resource(res) => res.label(),
+            Self::WindowLinks { window, .. } => Resource::Window((**window).clone()).label(),
             Self::KillServer => {
                 if lang.is_zh() {
                     "整个 tmux 服务进程 (kill-server)".into()
@@ -512,6 +518,7 @@ pub(super) struct SnapshotsViewState {
     pub tree_preview: Vec<String>,
     pub preview_scroll: usize,
     pub status_note: Option<String>,
+    pub pending_delete: Option<SnapshotSummary>,
 }
 
 /// Build the rich, localized, context-aware action menu for a Session, Window, or Pane.
@@ -838,6 +845,11 @@ impl<'a> App<'a> {
                 }));
             }
             A::Close => self.kill_confirm(resource),
+            A::UnlinkWindow => {
+                if let Resource::Window(window) = resource {
+                    self.window_close_confirm(window, true);
+                }
+            }
             A::EditInSplitStudio => self.open_split_studio(Some(resource)),
             A::LayoutAndResize => self.open_layout_studio(Some(resource)),
             A::ToggleSyncPanes => {
@@ -1126,8 +1138,12 @@ impl<'a> App<'a> {
             };
             return;
         };
-        let neighbor_id = neighbor.id.clone();
-        match self.tmux.swap_window(&window.id, &neighbor_id) {
+        match self.tmux.swap_window_links(
+            &window.session_id,
+            &window.id,
+            &neighbor.session_id,
+            &neighbor.id,
+        ) {
             Ok(()) => {
                 self.refresh_parent();
                 self.status = self
@@ -1658,12 +1674,14 @@ impl<'a> App<'a> {
             tree_preview: Vec::new(),
             preview_scroll: 0,
             status_note: None,
+            pending_delete: None,
         };
         self.reload_snapshots_state(&mut state);
         self.views.push(View::Snapshots(state));
     }
 
     pub(super) fn reload_snapshots_state(&self, state: &mut SnapshotsViewState) {
+        state.pending_delete = None;
         let Some(dir) = snapshot::resolve_snapshot_dir() else {
             state.snapshots.clear();
             state.tree_preview.clear();
@@ -1692,13 +1710,20 @@ impl<'a> App<'a> {
     }
 
     pub(super) fn refresh_selected_snapshot_preview(&self, state: &mut SnapshotsViewState) {
+        state.pending_delete = None;
+        state.status_note = None;
         state.preview_scroll = 0;
         let Some(summary) = state.snapshots.get(state.selected) else {
             state.tree_preview.clear();
             return;
         };
-        match snapshot::load_snapshot_file(&summary.path) {
-            Ok(snap) => state.tree_preview = snap.format_tree_preview(),
+        match snapshot::load_listed_snapshot(summary) {
+            Ok(snap) => {
+                state.tree_preview = snap.format_tree_preview();
+                state
+                    .tree_preview
+                    .insert(0, format!("File / 文件  {}", summary.path.display()));
+            }
             Err(err) => state.tree_preview = vec![err],
         }
     }
@@ -1707,7 +1732,8 @@ impl<'a> App<'a> {
         &mut self,
         name: &str,
         session_filter: Option<&SessionId>,
-    ) -> Result<WorkspaceSnapshot, String> {
+        confirmed_revision: Option<u64>,
+    ) -> Result<(), String> {
         let dir = snapshot::resolve_snapshot_dir().ok_or_else(|| {
             self.theme
                 .tr(
@@ -1716,53 +1742,109 @@ impl<'a> App<'a> {
                 )
                 .to_owned()
         })?;
+        if confirmed_revision.is_none()
+            && let Some(revision) = snapshot::destination_revision(&dir, name)?
+        {
+            self.views.push(View::Form(Form {
+                action: FormAction::ReplaceSnapshot {
+                    name: name.to_owned(),
+                    session_filter: session_filter.cloned(),
+                    revision,
+                },
+                input: TextInput::default(),
+            }));
+            return Ok(());
+        }
         let snap = snapshot::capture_snapshot(self.tmux, name, session_filter)?;
+        if snapshot::destination_revision(&dir, name)? != confirmed_revision {
+            return Err(self
+                .theme
+                .tr(
+                    "Snapshot destination changed. Review it before saving again.",
+                    "保存目标已变更，请检查后重新保存。",
+                )
+                .into());
+        }
         snapshot::save_snapshot(&dir, &snap)?;
-        Ok(snap)
+        self.status = if self.theme.language.is_zh() {
+            format!(
+                "✦ 已保存工作区快照 '{name}'（{} 会话 / {} 窗口）",
+                snap.session_count(),
+                snap.window_count()
+            )
+        } else {
+            format!(
+                "✦ Saved snapshot '{name}' ({} session(s), {} window(s))",
+                snap.session_count(),
+                snap.window_count()
+            )
+        };
+        if matches!(self.views.top(), Some(View::Snapshots(_)))
+            && let Some(View::Snapshots(mut state)) = self.views.pop()
+        {
+            self.reload_snapshots_state(&mut state);
+            state.status_note = Some(self.status.clone());
+            self.views.push(View::Snapshots(state));
+        }
+        Ok(())
     }
 
     pub(super) fn restore_snapshot_by_name(&mut self, name: &str) {
-        let Some(dir) = snapshot::resolve_snapshot_dir() else {
-            self.status = self
-                .theme
-                .tr(
-                    "No snapshot directory available (set HOME or JUSTMUX_SNAPSHOT_DIR)",
-                    "未找到快照目录（请设置 HOME 或 JUSTMUX_SNAPSHOT_DIR）",
-                )
-                .into();
-            return;
-        };
-        match snapshot::load_snapshot(&dir, name)
-            .and_then(|snap| snapshot::restore_snapshot(self.tmux, &snap))
-        {
+        let loaded = snapshot::resolve_snapshot_dir()
+            .ok_or_else(|| {
+                self.theme
+                    .tr("No snapshot directory available", "未找到快照目录")
+                    .to_owned()
+            })
+            .and_then(|dir| snapshot::load_snapshot(&dir, name));
+        let details = self.restore_loaded_snapshot(loaded, name);
+        self.open_snapshots_view();
+        if let Some(View::Snapshots(state)) = self.views.0.last_mut() {
+            state.tree_preview = details;
+            state.status_note = Some(self.status.clone());
+        }
+    }
+
+    fn restore_loaded_snapshot(
+        &mut self,
+        loaded: Result<WorkspaceSnapshot, String>,
+        name: &str,
+    ) -> Vec<String> {
+        match loaded.and_then(|snap| snapshot::restore_snapshot(self.tmux, &snap)) {
             Ok(report) => {
                 self.refresh_home_data();
-                let warn = if report.warnings.is_empty() {
-                    String::new()
-                } else if self.theme.language.is_zh() {
-                    format!("（{} 条提示）", report.warnings.len())
-                } else {
-                    format!(" ({} warning(s))", report.warnings.len())
-                };
                 self.status = if self.theme.language.is_zh() {
                     format!(
-                        "✦ 已恢复快照 '{name}'：新建 {} 会话 / 复用 {} / {} 窗口 / {} 窗格{warn}",
+                        "已恢复 '{name}' · 新建 {} 会话 / 复用 {} / {} 窗口 / {} 窗格 · {} 条提示",
                         report.sessions_created,
                         report.sessions_reused,
                         report.windows_created,
-                        report.panes_created
+                        report.panes_created,
+                        report.warnings.len()
                     )
                 } else {
                     format!(
-                        "✦ Restored '{name}': {} new / {} reused sessions, {} windows, {} panes{warn}",
+                        "Restored '{name}' · {} new / {} reused sessions, {} windows, {} panes · {} warnings",
                         report.sessions_created,
                         report.sessions_reused,
                         report.windows_created,
-                        report.panes_created
+                        report.panes_created,
+                        report.warnings.len()
                     )
                 };
+                let mut details = vec![self.status.clone()];
+                details.extend(
+                    report
+                        .warnings
+                        .into_iter()
+                        .map(|warning| format!("  ! {warning}")),
+                );
+                details
             }
-            Err(err) => self.status = err,
+            Err(err) => {
+                self.status = err;
+                vec![self.status.clone()]
+            }
         }
     }
 
@@ -1770,6 +1852,15 @@ impl<'a> App<'a> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
+        if state.pending_delete.is_some()
+            && !matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::PageUp | KeyCode::PageDown
+            )
+        {
+            self.refresh_selected_snapshot_preview(&mut state);
+            state.status_note = None;
+        }
         match key.code {
             KeyCode::Up => {
                 state.selected = super::wrap_step(state.selected, state.snapshots.len(), -1);
@@ -1799,8 +1890,11 @@ impl<'a> App<'a> {
                 state.preview_scroll = state.preview_scroll.saturating_sub(6);
             }
             KeyCode::PageDown => {
-                let max = state.tree_preview.len().saturating_sub(1);
-                state.preview_scroll = (state.preview_scroll + 6).min(max);
+                state.preview_scroll = state.preview_scroll.saturating_add(6);
+            }
+            KeyCode::Char('r' | 'R') if no_ctrl_alt => {
+                self.reload_snapshots_state(&mut state);
+                state.status_note = None;
             }
             KeyCode::Char('n' | 'N') if no_ctrl_alt => {
                 self.views.push(View::Snapshots(state));
@@ -1813,27 +1907,54 @@ impl<'a> App<'a> {
                 return;
             }
             KeyCode::Enter => {
-                if let Some(summary) = state.snapshots.get(state.selected).cloned() {
-                    self.restore_snapshot_by_name(&summary.name);
+                if let Some(pending) = state.pending_delete.take() {
+                    if state.snapshots.get(state.selected) == Some(&pending) {
+                        match snapshot::delete_listed_snapshot(&pending) {
+                            Ok(()) => {
+                                self.status = if self.theme.language.is_zh() {
+                                    format!("已删除文件 {}", pending.path.display())
+                                } else {
+                                    format!("Deleted file {}", pending.path.display())
+                                };
+                                self.reload_snapshots_state(&mut state);
+                            }
+                            Err(err) => {
+                                self.status = err;
+                                state.tree_preview = vec![self.status.clone()];
+                            }
+                        }
+                        state.status_note = Some(self.status.clone());
+                    } else {
+                        self.refresh_selected_snapshot_preview(&mut state);
+                    }
+                } else if let Some(summary) = state.snapshots.get(state.selected).cloned() {
+                    state.tree_preview = self.restore_loaded_snapshot(
+                        snapshot::load_listed_snapshot(&summary),
+                        &summary.name,
+                    );
+                    state.preview_scroll = 0;
                     state.status_note = Some(self.status.clone());
                 }
             }
             KeyCode::Char('x' | 'X') | KeyCode::Delete if no_ctrl_alt => {
-                if let Some(summary) = state.snapshots.get(state.selected).cloned()
-                    && let Some(dir) = snapshot::resolve_snapshot_dir()
-                {
-                    match snapshot::delete_snapshot(&dir, &summary.name) {
+                if let Some(summary) = state.snapshots.get(state.selected).cloned() {
+                    match snapshot::load_listed_snapshot(&summary) {
                         Ok(_) => {
-                            let msg = if self.theme.language.is_zh() {
-                                format!("✦ 已删除快照 '{}'", summary.name)
-                            } else {
-                                format!("✦ Deleted snapshot '{}'", summary.name)
-                            };
-                            self.reload_snapshots_state(&mut state);
-                            state.status_note = Some(msg.clone());
-                            self.status = msg;
+                            let prompt = self.theme.tr(
+                                "Permanently delete this snapshot file? Enter confirms. Change selection to cancel or Esc to close.",
+                                "永久删除此快照文件？Enter 确认，切换选择取消，Esc 返回。",
+                            ).to_owned();
+                            state.tree_preview =
+                                vec![prompt.clone(), summary.path.display().to_string()];
+                            state.preview_scroll = 0;
+                            state.status_note = Some(prompt);
+                            state.pending_delete = Some(summary);
                         }
-                        Err(err) => state.status_note = Some(err),
+                        Err(err) => {
+                            self.status = err.clone();
+                            state.tree_preview = vec![err.clone()];
+                            state.status_note = Some(err);
+                        }
                     }
                 }
             }
@@ -2025,7 +2146,10 @@ impl<'a> App<'a> {
     ) {
         match (purpose, chosen) {
             (TargetPickPurpose::MoveWindow(win), Resource::Session(sess)) => {
-                match self.tmux.move_window(&win.id, &sess.id) {
+                match self
+                    .tmux
+                    .move_window_link(&win.session_id, &win.id, &sess.id)
+                {
                     Ok(()) => {
                         self.refresh_parent();
                         self.status = if self.theme.language.is_zh() {
@@ -2038,7 +2162,10 @@ impl<'a> App<'a> {
                 }
             }
             (TargetPickPurpose::LinkWindow(win), Resource::Session(sess)) => {
-                match self.tmux.link_window(&win.id, &sess.id) {
+                match self
+                    .tmux
+                    .link_window_link(&win.session_id, &win.id, &sess.id)
+                {
                     Ok(()) => {
                         self.refresh_parent();
                         self.status = if self.theme.language.is_zh() {

@@ -3,8 +3,11 @@
 //! hover tooltips, VS Code drag-and-drop & sash resizing, interactive scrollbar,
 //! drag-to-select copy, toast notifications, and smart dirty-check live streaming.
 
+#[path = "docking.rs"]
+mod docking;
+
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     time::{Duration, Instant},
 };
@@ -40,6 +43,7 @@ const PIP_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const EXPOSE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(400);
 const ANIM_POLL_INTERVAL: Duration = Duration::from_millis(85);
+const WORKSPACE_POLL_INTERVAL: Duration = Duration::from_millis(1400);
 const EXPOSE_TILES_PER_PAGE: usize = 9;
 const EXPOSE_CAPTURE_LINES: usize = 36;
 const MIN_HOME_SPLIT_RATIO: u16 = 25;
@@ -195,12 +199,57 @@ pub(super) struct ExposeTileData {
 #[derive(Debug, Clone, Default)]
 pub(super) struct ExposeState {
     pub tiles: Vec<ExposeTileData>,
+    /// Session-qualified window links, in marking order, including off-page tiles.
+    pub marked: Vec<(SessionId, WindowId)>,
+    mark_anchor: Option<(SessionId, WindowId)>,
+    idle_polls: u8,
     pub selected: usize,
     pub page: usize,
     pub status_note: Option<String>,
 }
 
 impl ExposeState {
+    fn toggle_mark(&mut self, index: usize) -> Result<(), &'static str> {
+        let Some(tile) = self.tiles.get(index) else {
+            return Ok(());
+        };
+        let key = (tile.window.session_id.clone(), tile.window.id.clone());
+        if let Some(position) = self.marked.iter().position(|marked| *marked == key) {
+            self.marked.remove(position);
+        } else if self.marked.len() < 4 {
+            self.marked.push(key.clone());
+        } else {
+            return Err("Select at most four windows. / 最多选择四个窗口。");
+        }
+        self.mark_anchor = Some(key);
+        Ok(())
+    }
+
+    fn mark_range(&mut self, index: usize) -> Result<(), &'static str> {
+        let start = self
+            .mark_anchor
+            .as_ref()
+            .and_then(|key| {
+                self.tiles
+                    .iter()
+                    .position(|tile| tile.window.session_id == key.0 && tile.window.id == key.1)
+            })
+            .unwrap_or(self.selected);
+        let range = start.min(index)..=start.max(index);
+        if range.clone().count() > 4 {
+            return Err("Select at most four windows. / 最多选择四个窗口。");
+        }
+        self.mark_anchor = self
+            .tiles
+            .get(start)
+            .map(|tile| (tile.window.session_id.clone(), tile.window.id.clone()));
+        self.marked = range
+            .filter_map(|i| self.tiles.get(i))
+            .map(|tile| (tile.window.session_id.clone(), tile.window.id.clone()))
+            .collect();
+        Ok(())
+    }
+
     pub fn total_pages(&self) -> usize {
         self.tiles.len().div_ceil(EXPOSE_TILES_PER_PAGE).max(1)
     }
@@ -221,6 +270,59 @@ impl ExposeState {
         }
         self.selected = self.selected.min(self.tiles.len() - 1);
         self.page = self.selected / EXPOSE_TILES_PER_PAGE;
+    }
+
+    pub(super) fn select_tile(&mut self, index: usize, tmux: &dyn crate::tmux::Tmux) {
+        let previous = self.page_range();
+        self.selected = index;
+        self.sync_page_to_selected();
+        if previous != self.page_range() {
+            for tile in &mut self.tiles[previous] {
+                tile.preview_lines.clear();
+                tile.last_hash = 0;
+            }
+            self.capture_page(tmux, false);
+        }
+        self.idle_polls = 0;
+    }
+
+    /// Capture each distinct visible pane once. Linked windows may share a pane.
+    fn capture_page(&mut self, tmux: &dyn crate::tmux::Tmux, streaming: bool) -> u8 {
+        let mut samples = HashMap::with_capacity(EXPOSE_TILES_PER_PAGE);
+        let mut active = 0;
+        let range = self.page_range();
+        for tile in &mut self.tiles[range] {
+            let target = tile.active_pane_id.as_ref().map_or_else(
+                || Target::Window(tile.window.session_id.clone(), tile.window.id.clone()),
+                |pid| Target::Pane(pid.clone()),
+            );
+            let sample = samples.entry(target.clone()).or_insert_with(|| {
+                tmux.capture_pane(&target, EXPOSE_CAPTURE_LINES)
+                    .ok()
+                    .map(|lines| (hash_lines(&lines), lines))
+            });
+            let Some((hash, lines)) = sample.as_ref() else {
+                continue;
+            };
+            let delta = if tile.last_hash != *hash {
+                active += 1;
+                let diff = tile.preview_lines.len().abs_diff(lines.len());
+                tile.preview_lines.clone_from(lines);
+                tile.last_hash = *hash;
+                diff.clamp(2, 8) as u8
+            } else {
+                tile.sparkline[11].saturating_sub(2)
+            };
+            if streaming {
+                push_sparkline_sample(&mut tile.sparkline, delta);
+            }
+        }
+        self.idle_polls = if streaming && active == 0 {
+            self.idle_polls.saturating_add(1)
+        } else {
+            0
+        };
+        active
     }
 
     pub fn grid_columns(&self) -> usize {
@@ -467,12 +569,15 @@ pub(super) struct DesktopState {
     pub context_menu: Option<ContextMenuState>,
     pub inline_rename: Option<InlineRenameState>,
     pub drag: Option<DragState>,
+    pub pressed_button: Option<super::buttons::ButtonPress>,
+    pub dock_prediction: Option<docking::DockPrediction>,
     pub toast: Option<ToastState>,
     pub activity_sparkline: [u8; 12],
     pub last_preview_hash: u64,
     pub preview_error_lines: Vec<usize>,
     pub preview_selection: Option<((usize, usize), (usize, usize))>,
     pub last_stream_poll: Instant,
+    pub last_workspace_poll: Instant,
     pub last_frame_area: Rect,
     pub menubar_hits: Vec<(Rect, MenubarItem)>,
     pub sash_hits: Vec<(Rect, SashId)>,
@@ -494,12 +599,15 @@ impl Default for DesktopState {
             context_menu: None,
             inline_rename: None,
             drag: None,
+            pressed_button: None,
+            dock_prediction: None,
             toast: None,
             activity_sparkline: [0; 12],
             last_preview_hash: 0,
             preview_error_lines: Vec::new(),
             preview_selection: None,
             last_stream_poll: Instant::now(),
+            last_workspace_poll: Instant::now(),
             last_frame_area: Rect::default(),
             menubar_hits: Vec::new(),
             sash_hits: Vec::new(),
@@ -617,31 +725,85 @@ impl App<'_> {
         }
     }
 
-    /// Adaptive poll interval for `cli::run_tui`.
-    /// Strictly returns `None` for `live_stream` when `ScreenMode::Inline` so idle inline
-    /// terminals continue emitting 0 idle bytes!
-    pub fn next_poll_interval(&self, mode: ScreenMode) -> Option<Duration> {
+    fn stream_interval(&self, mode: ScreenMode) -> Option<Duration> {
         if self.desktop.pip_target.is_some() {
             return Some(PIP_POLL_INTERVAL);
         }
+        if mode != ScreenMode::Fullscreen || !self.config.live_stream {
+            return None;
+        }
+        match self.views.top() {
+            Some(View::Expose(state)) => {
+                // After four unchanged frames, reduce idle tmux subprocess churn.
+                Some(if state.idle_polls >= 4 {
+                    EXPOSE_POLL_INTERVAL * 3
+                } else {
+                    EXPOSE_POLL_INTERVAL
+                })
+            }
+            None | Some(View::Picker(_) | View::TargetPick(_) | View::Split(_))
+                if self.config.live_preview =>
+            {
+                Some(STREAM_POLL_INTERVAL)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn next_poll_interval(&self, mode: ScreenMode) -> Option<Duration> {
+        let interval = self
+            .stream_interval(mode)
+            .into_iter()
+            .chain(self.quick_look_poll_interval())
+            .min();
         if self.should_animate() || self.desktop.has_active_toast() {
-            return Some(ANIM_POLL_INTERVAL);
+            return Some(
+                interval
+                    .unwrap_or(ANIM_POLL_INTERVAL)
+                    .min(ANIM_POLL_INTERVAL),
+            );
         }
-        if mode == ScreenMode::Fullscreen && self.config.live_stream {
-            if matches!(self.views.top(), Some(View::Expose(_))) {
-                return Some(EXPOSE_POLL_INTERVAL);
-            }
-            if self.config.live_preview || matches!(self.views.top(), Some(View::Split(_))) {
-                return Some(STREAM_POLL_INTERVAL);
-            }
+        interval
+    }
+
+    /// Don't move targets while an interaction is in progress. Never poll the
+    /// workspace in Inline mode, in a form or during direct PIP input.
+    fn poll_workspace(&mut self, mode: ScreenMode) -> bool {
+        if mode != ScreenMode::Fullscreen
+            || !self.config.live_stream
+            || self.desktop.last_workspace_poll.elapsed() < WORKSPACE_POLL_INTERVAL
+            || self.desktop.pip_target.is_some()
+            || self.drawer_active()
+            || self.quick_look_active()
+            || self.desktop.drag.is_some()
+            || self.desktop.context_menu.is_some()
+            || self.desktop.inline_rename.is_some()
+            || self.preview_search.active
+            || self
+                .desktop
+                .last_click
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < DOUBLE_CLICK_WINDOW)
+            || !matches!(self.views.top(), None | Some(View::Expose(_)))
+            || (self.views.top().is_none()
+                && (!self.composer.value().is_empty() || !self.config.live_preview))
+            || !self.sync_workspace(true)
+        {
+            return false;
         }
-        None
+        if let Some(View::Expose(mut state)) = self.views.pop() {
+            self.rebuild_expose(&mut state);
+            self.views.push(View::Expose(state));
+        } else {
+            self.refresh_home_preview();
+        }
+        true
     }
 
     /// Advance animation/toast countdown and perform dirty-checked live preview/expose streaming.
     /// Returns `true` ONLY if visible output actually changed (skipping redraws on unchanged tmux state).
     pub fn tick_live_frame(&mut self, mode: ScreenMode) -> bool {
-        let mut dirty = false;
+        let mut dirty = self.tick_quick_look();
         if self.should_animate() {
             self.tick_animation();
             dirty = true;
@@ -650,27 +812,12 @@ impl App<'_> {
             dirty = true;
         }
 
-        let stream_interval = if self.desktop.pip_target.is_some() {
-            Some(PIP_POLL_INTERVAL)
-        } else if mode == ScreenMode::Fullscreen && self.config.live_stream {
-            if matches!(self.views.top(), Some(View::Expose(_))) {
-                Some(EXPOSE_POLL_INTERVAL)
-            } else if self.config.live_preview || matches!(self.views.top(), Some(View::Split(_))) {
-                Some(STREAM_POLL_INTERVAL)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some(interval) = stream_interval
+        if let Some(interval) = self.stream_interval(mode)
             && self.desktop.last_stream_poll.elapsed() >= interval
         {
             self.desktop.last_stream_poll = Instant::now();
-            if self.refresh_live_stream_dirty() {
-                dirty = true;
-            }
+            // A changed workspace already captured the newly visible page.
+            dirty |= self.poll_workspace(mode) || self.refresh_live_stream_dirty();
         }
         dirty
     }
@@ -679,43 +826,31 @@ impl App<'_> {
     pub(super) fn refresh_live_stream_dirty(&mut self) -> bool {
         match self.views.0.last_mut() {
             Some(View::Expose(state)) => {
-                let range = state.page_range();
-                let mut changed = false;
-                let mut active_tiles = 0_u8;
-                for tile in state.tiles.get_mut(range).into_iter().flatten() {
-                    let target = tile.active_pane_id.as_ref().map_or_else(
-                        || Target::Window(tile.window.session_id.clone(), tile.window.id.clone()),
-                        |pid| Target::Pane(pid.clone()),
-                    );
-                    if let Ok(lines) = self.tmux.capture_pane(&target, EXPOSE_CAPTURE_LINES) {
-                        let next_hash = hash_lines(&lines);
-                        let delta = if next_hash != tile.last_hash {
-                            changed = true;
-                            active_tiles = active_tiles.saturating_add(1);
-                            let line_diff = tile.preview_lines.len().abs_diff(lines.len());
-                            tile.preview_lines = lines;
-                            tile.last_hash = next_hash;
-                            (line_diff.clamp(2, 8)) as u8
-                        } else {
-                            tile.sparkline[11].saturating_sub(2)
-                        };
-                        push_sparkline_sample(&mut tile.sparkline, delta);
-                    }
-                }
+                let active_tiles = state.capture_page(self.tmux, true);
                 let global_sample = if active_tiles > 0 {
                     (active_tiles.saturating_mul(2) + 2).min(8)
                 } else {
                     self.desktop.activity_sparkline[11].saturating_sub(1)
                 };
                 push_sparkline_sample(&mut self.desktop.activity_sparkline, global_sample);
-                changed
+                active_tiles > 0
             }
             Some(View::Split(studio)) => {
                 if !self.config.live_preview {
                     return false;
                 }
                 let mut changed = false;
-                for (_, fill) in studio.root.leaves() {
+                let mut fills: Vec<_> = studio
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .map(|(_, fill)| fill)
+                    .collect();
+                let candidate = studio.fill_for_row(studio.window_cursor);
+                if !fills.contains(&candidate) {
+                    fills.push(candidate);
+                }
+                for fill in fills {
                     match fill {
                         SplitSlotFill::Pane(pid) => {
                             if let Ok(lines) = self
@@ -1070,87 +1205,208 @@ impl App<'_> {
     pub(super) fn open_expose_view(&mut self) {
         self.desktop.context_menu = None;
         self.desktop.inline_rename = None;
-        self.refresh_home_data();
-        let state = self.build_expose_state(0);
-        // Replace existing Expose view if already on top.
+        let mut state = ExposeState::default();
+        self.refresh_expose_state(&mut state);
         if matches!(self.views.top(), Some(View::Expose(_))) {
             self.views.pop();
         }
         self.views.push(View::Expose(state));
     }
 
-    pub(super) fn build_expose_state(&self, prev_selected: usize) -> ExposeState {
+    pub(super) fn refresh_expose_state(&mut self, state: &mut ExposeState) {
+        self.sync_workspace(false);
+        self.rebuild_expose(state);
+    }
+
+    fn rebuild_expose(&self, state: &mut ExposeState) {
+        let selected = state
+            .tiles
+            .get(state.selected)
+            .map(|t| (t.window.session_id.clone(), t.window.id.clone()));
+        let old_sparks: HashMap<_, _> = state
+            .tiles
+            .iter()
+            .map(|t| ((&t.window.session_id, &t.window.id), t.sparkline))
+            .collect();
+        let clients: HashMap<_, _> = self
+            .home_sessions
+            .iter()
+            .map(|s| (&s.id, s.attached))
+            .collect();
+        let mut panes = HashMap::new();
+        for p in &self.home_panes {
+            let (representative, dead) = panes.entry(&p.window_id).or_insert((p, false));
+            if p.active {
+                *representative = p;
+            }
+            *dead |= p.dead;
+        }
         let mut tiles = Vec::with_capacity(self.home_windows.len());
         for window in &self.home_windows {
-            let rep_pane = self.representative_pane_for_window(&window.id);
-            let active_pane_id = rep_pane.as_ref().map(|p| p.id.clone());
-            let command = rep_pane
-                .as_ref()
-                .map(|p| p.current_command.clone())
-                .unwrap_or_default();
-            let target = active_pane_id.as_ref().map_or_else(
-                || Target::Window(window.session_id.clone(), window.id.clone()),
-                |pid| Target::Pane(pid.clone()),
-            );
-            let preview_lines = self
-                .tmux
-                .capture_pane(&target, EXPOSE_CAPTURE_LINES)
-                .ok()
-                .unwrap_or_default();
-            let last_hash = hash_lines(&preview_lines);
-            let dead = self
-                .home_panes
-                .iter()
-                .any(|p| p.window_id == window.id && p.dead);
-            let multi_clients = self
-                .home_sessions
-                .iter()
-                .find(|s| s.id == window.session_id)
-                .map_or(0, |s| s.attached);
+            let rep = panes.get(&window.id);
             let flags = WindowStatusFlags {
                 zoomed: window.zoomed,
                 synchronized: window.synchronized,
                 activity: window.activity_flag,
                 bell: window.bell_flag,
                 silence: window.silence_flag,
-                dead,
-                multi_clients,
+                dead: rep.is_some_and(|(_, dead)| *dead),
+                multi_clients: clients.get(&window.session_id).copied().unwrap_or(0),
             };
+            if selected
+                .as_ref()
+                .is_some_and(|(sid, wid)| *sid == window.session_id && *wid == window.id)
+            {
+                state.selected = tiles.len();
+            }
             tiles.push(ExposeTileData {
                 window: window.clone(),
-                active_pane_id,
-                command,
-                preview_lines,
-                last_hash,
-                sparkline: [0; 12],
+                active_pane_id: rep.map(|(p, _)| p.id.clone()),
+                command: rep
+                    .map(|(p, _)| p.current_command.clone())
+                    .unwrap_or_default(),
+                preview_lines: Vec::new(),
+                last_hash: 0,
+                sparkline: old_sparks
+                    .get(&(&window.session_id, &window.id))
+                    .copied()
+                    .unwrap_or_default(),
                 flags,
             });
         }
-        let mut state = ExposeState {
-            tiles,
-            selected: prev_selected,
-            page: 0,
-            status_note: None,
-        };
+        state.tiles = tiles;
         state.sync_page_to_selected();
-        state
+        state.capture_page(self.tmux, false);
     }
 
-    pub(super) fn refresh_expose_state(&mut self, state: &mut ExposeState) {
-        self.refresh_home_data();
-        let old_sparks: std::collections::HashMap<WindowId, ([u8; 12], u64)> = state
-            .tiles
-            .iter()
-            .map(|t| (t.window.id.clone(), (t.sparkline, t.last_hash)))
-            .collect();
-        let mut rebuilt = self.build_expose_state(state.selected);
-        for tile in &mut rebuilt.tiles {
-            if let Some((spark, _)) = old_sparks.get(&tile.window.id) {
-                tile.sparkline = *spark;
-            }
+    /// Staging never mutates tmux. The existing Split Studio still owns Apply.
+    fn stage_expose_marks(&mut self, state: &ExposeState) -> Result<(), String> {
+        if !(2..=4).contains(&state.marked.len()) {
+            return Err(self
+                .theme
+                .tr(
+                    "Mark 2–4 windows with m or Ctrl-click, then press g.",
+                    "用 m 或 Ctrl+单击标记 2–4 个窗口，再按 g。",
+                )
+                .into());
         }
-        rebuilt.status_note = state.status_note.take();
-        *state = rebuilt;
+        let windows = self.tmux.list_windows(None).map_err(|e| e.to_string())?;
+        let panes = self.tmux.list_panes(None).map_err(|e| e.to_string())?;
+        let mut chosen = Vec::new();
+        let mut unique = std::collections::HashSet::new();
+        for (sid, wid) in &state.marked {
+            let Some(window) = windows
+                .iter()
+                .find(|w| w.session_id == *sid && w.id == *wid)
+            else {
+                return Err(self
+                    .theme
+                    .tr(
+                        "A marked window disappeared. Refresh and select the windows again.",
+                        "标记的窗口已不存在，请刷新后重新选择。",
+                    )
+                    .into());
+            };
+            if !unique.insert(wid.clone()) {
+                return Err(self
+                    .theme
+                    .tr(
+                        "Two marked tiles link to the same window. Mark each window only once.",
+                        "两个标记指向同一个共享窗口，请只选择其中一个链接。",
+                    )
+                    .into());
+            }
+            let mut window_panes = std::collections::HashSet::new();
+            for pane in panes.iter().filter(|p| p.window_id == *wid) {
+                window_panes.insert(pane.id.clone());
+            }
+            if window.panes != 1 || window_panes.len() != 1 {
+                return Err(self.theme.tr(
+                    "Grouping accepts single-pane windows. Use Split Studio to choose from multi-pane windows.",
+                    "分组只接受单窗格窗口，多窗格窗口请在分屏工作台中选择具体窗格。",
+                ).into());
+            }
+            chosen.push(window.clone());
+        }
+        let first = chosen[0].clone();
+        self.open_split_studio(Some(Resource::Window(first)));
+        let Some(View::Split(mut studio)) = self.views.pop() else {
+            return Err(self
+                .theme
+                .tr("Could not open Split Studio.", "无法打开分屏工作台。")
+                .into());
+        };
+        // Recheck the options captured by the studio, including a concurrent split.
+        if chosen.iter().any(|window| {
+            !studio
+                .window_options
+                .iter()
+                .any(|option| option.window.id == window.id && option.window.panes == 1)
+        }) {
+            return Err(self
+                .theme
+                .tr(
+                    "Window state changed. Select again.",
+                    "窗口状态已改变，请重新选择。",
+                )
+                .into());
+        }
+        let preset = match chosen.len() {
+            2 => super::split::SplitLayoutPreset::OneByTwo,
+            3 => super::split::SplitLayoutPreset::MainPlusTwo,
+            _ => super::split::SplitLayoutPreset::TwoByTwo,
+        };
+        let (next_id, selected_slot) = studio.root.apply_preset_layout(preset);
+        studio.next_slot_id = next_id;
+        studio.selected_slot = selected_slot;
+        for ((slot, _), window) in studio.root.leaves().into_iter().zip(chosen) {
+            studio
+                .root
+                .set_slot_fill(slot, SplitSlotFill::Window(window.id));
+        }
+        studio.sync_cursor_to_selected_slot();
+        self.views.push(View::Split(studio));
+        self.status = self
+            .theme
+            .tr(
+                "Grouped layout draft ready. Review it and press Enter to apply; Esc cancels.",
+                "已生成分组布局草稿。检查后按 Enter 应用，Esc 放弃。",
+            )
+            .into();
+        Ok(())
+    }
+
+    fn expose_modified_click(&mut self, mouse: MouseEvent) -> bool {
+        if self.desktop.context_menu.is_some()
+            || self.desktop.inline_rename.is_some()
+            || !matches!(self.views.top(), Some(View::Expose(_)))
+        {
+            return false;
+        }
+        let Some(index) = self
+            .desktop
+            .expose_hits
+            .iter()
+            .find(|hit| hit.rect.contains((mouse.column, mouse.row).into()))
+            .map(|hit| hit.tile_index)
+        else {
+            return false;
+        };
+        let Some(View::Expose(mut state)) = self.views.pop() else {
+            return false;
+        };
+        let result = if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+            state.mark_range(index)
+        } else {
+            state.toggle_mark(index)
+        };
+        state.select_tile(index, self.tmux);
+        state.status_note = result.err().map(str::to_owned);
+        self.cancel_button_press();
+        self.desktop.last_click = None;
+        self.desktop.drag = None;
+        self.views.push(View::Expose(state));
+        true
     }
 
     pub(super) fn expose_key(&mut self, mut state: ExposeState, key: KeyEvent) {
@@ -1159,58 +1415,49 @@ impl App<'_> {
         let no_ctrl_alt = !ctrl && !alt;
         let total = state.tiles.len();
         let cols = state.grid_columns() as isize;
-        match key.code {
-            KeyCode::Left => {
-                state.selected = wrap_step(state.selected, total, -1);
-                state.sync_page_to_selected();
+        let code = match key.code {
+            KeyCode::Char('h') if no_ctrl_alt => KeyCode::Left,
+            KeyCode::Char('l') if no_ctrl_alt => KeyCode::Right,
+            KeyCode::Char('k') if no_ctrl_alt => KeyCode::Up,
+            KeyCode::Char('p') if ctrl && !alt => KeyCode::Up,
+            KeyCode::Char('j') if no_ctrl_alt => KeyCode::Down,
+            KeyCode::Char('n') if ctrl && !alt => KeyCode::Down,
+            code => code,
+        };
+        match code {
+            KeyCode::Char('m') if no_ctrl_alt => {
+                state.status_note = state.toggle_mark(state.selected).err().map(str::to_owned);
             }
-            KeyCode::Char('h') if no_ctrl_alt => {
-                state.selected = wrap_step(state.selected, total, -1);
-                state.sync_page_to_selected();
+            KeyCode::Char('M') if no_ctrl_alt => {
+                state.marked.clear();
+                state.mark_anchor = None;
+                state.status_note = None;
             }
-            KeyCode::Right => {
-                state.selected = wrap_step(state.selected, total, 1);
-                state.sync_page_to_selected();
+            KeyCode::Char('g') if no_ctrl_alt => {
+                match self.stage_expose_marks(&state) {
+                    Ok(()) => {
+                        // Keep the wall below the draft so Esc returns to the selection.
+                        if let Some(split @ View::Split(_)) = self.views.pop() {
+                            self.views.push(View::Expose(state));
+                            self.views.push(split);
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        state.status_note = Some(error.clone());
+                        self.status = error;
+                    }
+                }
             }
-            KeyCode::Char('l') if no_ctrl_alt => {
-                state.selected = wrap_step(state.selected, total, 1);
-                state.sync_page_to_selected();
-            }
-            KeyCode::Up => {
-                state.selected = wrap_step(state.selected, total, -cols);
-                state.sync_page_to_selected();
-            }
-            KeyCode::Char('k') if no_ctrl_alt => {
-                state.selected = wrap_step(state.selected, total, -cols);
-                state.sync_page_to_selected();
-            }
-            KeyCode::Char('p') if ctrl && !alt => {
-                state.selected = wrap_step(state.selected, total, -cols);
-                state.sync_page_to_selected();
-            }
-            KeyCode::Down => {
-                state.selected = wrap_step(state.selected, total, cols);
-                state.sync_page_to_selected();
-            }
-            KeyCode::Char('j') if no_ctrl_alt => {
-                state.selected = wrap_step(state.selected, total, cols);
-                state.sync_page_to_selected();
-            }
-            KeyCode::Char('n') if ctrl && !alt => {
-                state.selected = wrap_step(state.selected, total, cols);
-                state.sync_page_to_selected();
-            }
-            KeyCode::PageUp => {
-                let pages = state.total_pages();
-                state.page = wrap_step(state.page, pages, -1);
-                state.selected = state.page * EXPOSE_TILES_PER_PAGE;
-                state.sync_page_to_selected();
-            }
-            KeyCode::PageDown => {
-                let pages = state.total_pages();
-                state.page = wrap_step(state.page, pages, 1);
-                state.selected = state.page * EXPOSE_TILES_PER_PAGE;
-                state.sync_page_to_selected();
+
+            KeyCode::Left => state.select_tile(wrap_step(state.selected, total, -1), self.tmux),
+            KeyCode::Right => state.select_tile(wrap_step(state.selected, total, 1), self.tmux),
+            KeyCode::Up => state.select_tile(wrap_step(state.selected, total, -cols), self.tmux),
+            KeyCode::Down => state.select_tile(wrap_step(state.selected, total, cols), self.tmux),
+            KeyCode::PageUp | KeyCode::PageDown => {
+                let delta = if key.code == KeyCode::PageUp { -1 } else { 1 };
+                let page = wrap_step(state.page, state.total_pages(), delta);
+                state.select_tile(page * EXPOSE_TILES_PER_PAGE, self.tmux);
             }
             KeyCode::Enter => {
                 if let Some(tile) = state.tiles.get(state.selected).cloned() {
@@ -1321,6 +1568,10 @@ impl App<'_> {
                     sparkline: &tile.sparkline,
                     flags: tile.flags,
                     selected: idx == state.selected,
+                    marked: state
+                        .marked
+                        .iter()
+                        .any(|(sid, wid)| *sid == tile.window.session_id && *wid == tile.window.id),
                     hovered,
                     hovered_control,
                     pip_active,
@@ -1341,6 +1592,7 @@ impl App<'_> {
             page: state.page,
             total_pages: state.total_pages(),
             total_windows: state.tiles.len(),
+            marked_count: state.marked.len(),
             pip_active: self.desktop.pip_target.is_some(),
             status_note: state.status_note.as_deref(),
         }
@@ -1590,7 +1842,7 @@ impl App<'_> {
         items.push(Self::menu_entry(
             "⏻",
             tr("Quit JustMux", "退出 JustMux"),
-            "Esc",
+            "/quit",
             true,
             true,
             ContextMenuAction::RunCommand(CommandKind::Quit),
@@ -1650,18 +1902,35 @@ impl App<'_> {
             ContextMenuAction::InlineRename(rename_target),
         ));
 
-        let actions = resource.actions_for(&self.piping_panes, self.theme.language);
+        let actions = self.resource_actions(&resource);
+        // Session and pane menus can enter the same visual draft as /split.
+        // Window actions already include this entry.
+        if !actions
+            .iter()
+            .any(|(_, action)| *action == ResourceAction::EditInSplitStudio)
+        {
+            items.push(Self::menu_entry(
+                "◫",
+                tr("Arrange in Split Studio", "在分屏工作台中排布"),
+                "/split",
+                false,
+                true,
+                ContextMenuAction::Resource(resource.clone(), ResourceAction::EditInSplitStudio),
+            ));
+        }
         for (idx, (label, act)) in actions.into_iter().enumerate() {
             let (icon, shortcut, danger) = match act {
-                ResourceAction::Open => ("▸", "Enter", false),
+                ResourceAction::Open => ("▸", "/resume", false),
                 ResourceAction::AttachReadOnly => ("👁", "", false),
-                ResourceAction::NewWindow => ("+", "n", false),
-                ResourceAction::Rename | ResourceAction::RenamePaneTitle => ("✎", "F2", false),
-                ResourceAction::DetachOthers => ("⏏", "", false),
-                ResourceAction::SaveSnapshot => ("💾", "", false),
-                ResourceAction::Close => ("✕", "Mid", true),
-                ResourceAction::EditInSplitStudio => ("◫", "", false),
-                ResourceAction::LayoutAndResize => ("▦", "", false),
+                ResourceAction::NewWindow => ("+", "/window", false),
+                ResourceAction::Rename => ("✎", "/rename", false),
+                ResourceAction::RenamePaneTitle => ("✎", "/pane", false),
+                ResourceAction::DetachOthers => ("⏏", "/clients", false),
+                ResourceAction::SaveSnapshot => ("💾", "/snapshot", false),
+                ResourceAction::Close => ("✕", "/kill", true),
+                ResourceAction::UnlinkWindow => ("↗", "", false),
+                ResourceAction::EditInSplitStudio => ("◫", "/split", false),
+                ResourceAction::LayoutAndResize => ("▦", "/layout", false),
                 ResourceAction::ToggleSyncPanes => ("⚡", "", false),
                 ResourceAction::CycleMonitor => ("🔔", "", false),
                 ResourceAction::MoveWindowToSession => ("⇢", "", false),
@@ -1993,9 +2262,21 @@ impl App<'_> {
     /// Full desktop mouse dispatcher returning `true` ONLY when visible state or hover target changed.
     pub(super) fn handle_desktop_mouse(&mut self, mouse: MouseEvent) -> bool {
         let (col, row) = (mouse.column, mouse.row);
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && mouse
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+            && self.expose_modified_click(mouse)
+        {
+            return true;
+        }
         match mouse.kind {
-            MouseEventKind::Moved => self.handle_mouse_moved(col, row),
+            MouseEventKind::Moved => {
+                let cancelled = self.cancel_button_if_moved(col, row);
+                self.handle_mouse_moved(col, row) || cancelled
+            }
             MouseEventKind::ScrollUp => {
+                self.cancel_button_press();
                 if let Some(menu) = self.desktop.context_menu.as_mut() {
                     let len = menu.items.len();
                     menu.selected = wrap_step(menu.selected, len, -1);
@@ -2008,6 +2289,7 @@ impl App<'_> {
                 true
             }
             MouseEventKind::ScrollDown => {
+                self.cancel_button_press();
                 if let Some(menu) = self.desktop.context_menu.as_mut() {
                     let len = menu.items.len();
                     menu.selected = wrap_step(menu.selected, len, 1);
@@ -2019,11 +2301,33 @@ impl App<'_> {
                 self.mouse_scroll(col, row, false);
                 true
             }
-            MouseEventKind::Down(MouseButton::Right) => self.handle_mouse_right_click(col, row),
-            MouseEventKind::Down(MouseButton::Middle) => self.handle_mouse_middle_click(col, row),
-            MouseEventKind::Down(MouseButton::Left) => self.handle_mouse_left_down(col, row),
-            MouseEventKind::Drag(MouseButton::Left) => self.handle_mouse_left_drag(col, row),
-            MouseEventKind::Up(MouseButton::Left) => self.handle_mouse_left_up(col, row),
+            MouseEventKind::Down(MouseButton::Right) => {
+                self.cancel_button_press();
+                self.handle_mouse_right_click(col, row)
+            }
+            MouseEventKind::Down(MouseButton::Middle) => {
+                self.cancel_button_press();
+                self.handle_mouse_middle_click(col, row)
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.cancel_button_press();
+                if self.arm_button_at(col, row) {
+                    true
+                } else {
+                    self.handle_mouse_left_down(col, row)
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if self.desktop.pressed_button.is_some() {
+                    self.cancel_button_if_moved(col, row);
+                    true
+                } else {
+                    self.handle_mouse_left_drag(col, row)
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => self
+                .release_button_at(col, row)
+                .unwrap_or_else(|| self.handle_mouse_left_up(col, row)),
             _ => false,
         }
     }
@@ -2353,7 +2657,7 @@ impl App<'_> {
                         Self::menu_entry(
                             "▸",
                             tr("Open Window", "进入此窗口"),
-                            "Enter",
+                            "/resume",
                             false,
                             false,
                             ContextMenuAction::ExposeEnter(idx),
@@ -2369,7 +2673,7 @@ impl App<'_> {
                         Self::menu_entry(
                             "✎",
                             tr("Inline Rename", "行内重命名"),
-                            "F2",
+                            "/rename",
                             false,
                             false,
                             ContextMenuAction::InlineRename(RenameTarget::Window(
@@ -2378,9 +2682,20 @@ impl App<'_> {
                             )),
                         ),
                         Self::menu_entry(
+                            "◫",
+                            tr("Arrange in Split Studio", "在分屏工作台中排布"),
+                            "/split",
+                            false,
+                            false,
+                            ContextMenuAction::Resource(
+                                Resource::Window(tile.window.clone()),
+                                ResourceAction::EditInSplitStudio,
+                            ),
+                        ),
+                        Self::menu_entry(
                             "✕",
                             tr("Close Window (yes confirm)", "关闭窗口（需确认）"),
-                            "x",
+                            "/kill",
                             true,
                             true,
                             ContextMenuAction::ExposeClose(idx),
@@ -2575,7 +2890,7 @@ impl App<'_> {
         }
     }
 
-    fn handle_mouse_left_down(&mut self, col: u16, row: u16) -> bool {
+    pub(super) fn handle_mouse_left_down(&mut self, col: u16, row: u16) -> bool {
         let pt = (col, row).into();
 
         // 1. Floating inline rename click-outside dismiss.
@@ -2822,6 +3137,10 @@ impl App<'_> {
                         }
                     }
                     state.selected = hit.tile_index.min(state.tiles.len().saturating_sub(1));
+                    state.mark_anchor = state
+                        .tiles
+                        .get(state.selected)
+                        .map(|tile| (tile.window.session_id.clone(), tile.window.id.clone()));
                     let dbl = self
                         .desktop
                         .record_click(ClickableItem::ExposeTile(hit.tile_index));
@@ -2872,11 +3191,12 @@ impl App<'_> {
                     self.views.push(View::Split(studio));
                     return true;
                 }
-                if let Some((_, slot_id)) = studio
-                    .slot_hits
-                    .iter()
-                    .find(|(rect, _)| rect.contains(pt))
-                    .copied()
+                if studio.pane_choice.is_none()
+                    && let Some((_, slot_id)) = studio
+                        .slot_hits
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pt))
+                        .copied()
                 {
                     let _ = self.desktop.record_click(ClickableItem::SplitSlot(slot_id));
                     if studio.select_slot(slot_id) {
@@ -2907,9 +3227,7 @@ impl App<'_> {
                     let _ = self
                         .desktop
                         .record_click(ClickableItem::SplitWindow(clicked));
-                    if studio.assign_cursor_row(clicked) {
-                        self.ensure_selected_split_preview(&mut studio);
-                    }
+                    self.assign_split_candidate(&mut studio, clicked);
                     self.views.push(View::Split(studio));
                     return true;
                 }
@@ -2966,7 +3284,7 @@ impl App<'_> {
                 if let Some(rect) = self.subview_list_rect
                     && rect.contains(pt)
                 {
-                    let actions = resource.actions_for(&self.piping_panes, self.theme.language);
+                    let actions = self.resource_actions(&resource);
                     let clicked =
                         Self::list_scroll_offset(selected, rect.height) + usize::from(row - rect.y);
                     if let Some((_, action)) = actions.get(clicked) {
@@ -3439,6 +3757,7 @@ impl App<'_> {
                         };
                     }
                 }
+                self.update_dock_prediction(&mut drag);
                 let redraw = drag.active;
                 self.desktop.drag = Some(drag);
                 redraw
@@ -3461,6 +3780,7 @@ impl App<'_> {
                     drag.split_dock_slot = Some((target_slot, zone));
                     drag.hover_detail = dock_zone_hint(zone, zh);
                 }
+                self.update_dock_prediction(&mut drag);
                 let redraw = drag.active;
                 self.desktop.drag = Some(drag);
                 redraw
@@ -3483,6 +3803,7 @@ impl App<'_> {
                     drag.expose_dock_tile = Some((hit.tile_index, zone));
                     drag.hover_detail = dock_zone_hint(zone, zh);
                 }
+                self.update_dock_prediction(&mut drag);
                 let redraw = drag.active;
                 self.desktop.drag = Some(drag);
                 redraw
@@ -3496,6 +3817,9 @@ impl App<'_> {
         };
         if !drag.active {
             return false;
+        }
+        if self.finish_dock_prediction(&drag, (col, row)) {
+            return true;
         }
         let pt = (col, row).into();
         match drag.kind {
@@ -3541,52 +3865,14 @@ impl App<'_> {
                 }
                 true
             }
-            DragKind::MatrixWindow {
-                window,
-                pane_id,
-                previous_preview_pane,
-                ..
-            } => {
-                // 1. Drop onto Home Preview Card Edge Dock Zone -> join_pane_ordered!
-                if let Some((prev_rect, zone)) = drag.dock_target
-                    && prev_rect.contains(pt)
+            DragKind::MatrixWindow { window, .. } => {
+                // Edge operations were consumed above and only create drafts.
+                // The center retains its existing focus behavior.
+                if drag
+                    .dock_target
+                    .is_some_and(|(rect, zone)| zone == DockZone::Center && rect.contains(pt))
                 {
-                    if zone == DockZone::Center {
-                        self.refresh_home_preview();
-                        return true;
-                    }
-                    let src_pane = pane_id.or_else(|| {
-                        self.representative_pane_for_window(&window.id)
-                            .map(|p| p.id)
-                    });
-                    let dst_pane = previous_preview_pane
-                        .filter(|d| Some(d) != src_pane.as_ref())
-                        .or_else(|| {
-                            self.home_panes
-                                .iter()
-                                .find(|p| {
-                                    p.window_id != window.id && p.session_id == window.session_id
-                                })
-                                .map(|p| p.id.clone())
-                        })
-                        .or_else(|| self.focused_or_active_pane().map(|p| p.id));
-                    if let (Some(src), Some(dst)) = (src_pane, dst_pane)
-                        && src != dst
-                    {
-                        let (dir, before) = dock_zone_to_split(zone);
-                        match self.tmux.join_pane_ordered(&src, &dst, dir, before) {
-                            Ok(()) => {
-                                self.refresh_home_data();
-                                let msg = if self.theme.language.is_zh() {
-                                    format!("✦ 已停靠分屏：{}", dock_zone_hint(zone, true))
-                                } else {
-                                    format!("✦ Docked pane: {}", dock_zone_hint(zone, false))
-                                };
-                                self.push_toast(ToastKind::Success, msg);
-                            }
-                            Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
-                        }
-                    }
+                    self.refresh_home_preview();
                     return true;
                 }
 
@@ -3603,7 +3889,10 @@ impl App<'_> {
                         {
                             let sid = target_s.id.clone();
                             let sname = target_s.name.clone();
-                            match self.tmux.move_window(&window.id, &sid) {
+                            match self
+                                .tmux
+                                .move_window_link(&window.session_id, &window.id, &sid)
+                            {
                                 Ok(()) => {
                                     self.refresh_home_data();
                                     let msg = if self.theme.language.is_zh() {
@@ -3628,10 +3917,11 @@ impl App<'_> {
                             let cwd = std::env::current_dir()
                                 .unwrap_or_else(|_| std::path::PathBuf::from("."));
                             match self.tmux.new_session(&candidate, &cwd) {
-                                Ok(new_sess) => match self
-                                    .tmux
-                                    .move_window(&window.id, &new_sess.id)
-                                {
+                                Ok(new_sess) => match self.tmux.move_window_link(
+                                    &window.session_id,
+                                    &window.id,
+                                    &new_sess.id,
+                                ) {
                                     Ok(()) => {
                                         self.refresh_home_data();
                                         let msg = if self.theme.language.is_zh() {
@@ -3658,7 +3948,12 @@ impl App<'_> {
                             let target_wname = target_w.name.clone();
                             let target_sname = target_w.session_name.clone();
                             if target_sid == window.session_id {
-                                match self.tmux.swap_window(&window.id, &target_wid) {
+                                match self.tmux.swap_window_links(
+                                    &window.session_id,
+                                    &window.id,
+                                    &target_sid,
+                                    &target_wid,
+                                ) {
                                     Ok(()) => {
                                         self.refresh_home_data();
                                         let msg = if self.theme.language.is_zh() {
@@ -3671,7 +3966,11 @@ impl App<'_> {
                                     Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
                                 }
                             } else {
-                                match self.tmux.move_window(&window.id, &target_sid) {
+                                match self.tmux.move_window_link(
+                                    &window.session_id,
+                                    &window.id,
+                                    &target_sid,
+                                ) {
                                     Ok(()) => {
                                         self.refresh_home_data();
                                         let msg = if self.theme.language.is_zh() {
@@ -3717,62 +4016,38 @@ impl App<'_> {
                 true
             }
             DragKind::ExposeTile {
-                tile_index,
-                window,
-                pane_id,
-                ..
+                tile_index, window, ..
             } => {
                 if let Some((target_idx, zone)) = drag.expose_dock_tile
                     && target_idx != tile_index
                     && let Some(View::Expose(mut state)) = self.views.pop()
                 {
-                    if let Some(target_tile) = state.tiles.get(target_idx).cloned() {
-                        if zone == DockZone::Center {
-                            let res = if target_tile.window.session_id == window.session_id {
-                                self.tmux.swap_window(&window.id, &target_tile.window.id)
-                            } else {
-                                self.tmux
-                                    .move_window(&window.id, &target_tile.window.session_id)
-                            };
-                            match res {
-                                Ok(()) => {
-                                    self.refresh_expose_state(&mut state);
-                                    self.push_toast(
-                                        ToastKind::Success,
-                                        self.theme.tr("✦ Rearranged windows", "✦ 已重排窗口"),
-                                    );
-                                }
-                                Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
-                            }
+                    if let Some(target_tile) = state.tiles.get(target_idx).cloned()
+                        && zone == DockZone::Center
+                    {
+                        let res = if target_tile.window.session_id == window.session_id {
+                            self.tmux.swap_window_links(
+                                &window.session_id,
+                                &window.id,
+                                &target_tile.window.session_id,
+                                &target_tile.window.id,
+                            )
                         } else {
-                            let src = pane_id.or_else(|| {
-                                self.representative_pane_for_window(&window.id)
-                                    .map(|p| p.id)
-                            });
-                            let dst = target_tile.active_pane_id.or_else(|| {
-                                self.representative_pane_for_window(&target_tile.window.id)
-                                    .map(|p| p.id)
-                            });
-                            if let (Some(src), Some(dst)) = (src, dst)
-                                && src != dst
-                            {
-                                let (dir, before) = dock_zone_to_split(zone);
-                                match self.tmux.join_pane_ordered(&src, &dst, dir, before) {
-                                    Ok(()) => {
-                                        self.refresh_expose_state(&mut state);
-                                        let msg = if self.theme.language.is_zh() {
-                                            format!("✦ 已停靠分屏：{}", dock_zone_hint(zone, true))
-                                        } else {
-                                            format!(
-                                                "✦ Docked pane: {}",
-                                                dock_zone_hint(zone, false)
-                                            )
-                                        };
-                                        self.push_toast(ToastKind::Success, msg);
-                                    }
-                                    Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
-                                }
+                            self.tmux.move_window_link(
+                                &window.session_id,
+                                &window.id,
+                                &target_tile.window.session_id,
+                            )
+                        };
+                        match res {
+                            Ok(()) => {
+                                self.refresh_expose_state(&mut state);
+                                self.push_toast(
+                                    ToastKind::Success,
+                                    self.theme.tr("✦ Rearranged windows", "✦ 已重排窗口"),
+                                );
                             }
+                            Err(err) => self.push_toast(ToastKind::Error, err.to_string()),
                         }
                     }
                     self.views.push(View::Expose(state));
@@ -3791,6 +4066,7 @@ impl App<'_> {
         frame: &mut ratatui::Frame<'_>,
         area: Rect,
     ) {
+        self.render_dock_prediction(frame);
         let menu_items: Vec<ContextMenuItemView> = self
             .desktop
             .context_menu
@@ -3823,7 +4099,11 @@ impl App<'_> {
                 label,
                 detail: &d.hover_detail,
                 cursor: d.cursor,
-                dock_target: d.dock_target,
+                dock_target: if self.desktop.dock_prediction.is_some() {
+                    None
+                } else {
+                    d.dock_target
+                },
             })
         });
 
@@ -4017,6 +4297,124 @@ mod tests {
     }
 
     #[test]
+    fn context_commands_keep_the_clicked_window_and_cancel_without_changes() {
+        let socket = format!(
+            "jm-context-command-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        );
+        let tmux = crate::tmux::TmuxClient::new(crate::tmux::SocketSpec::Name(socket))
+            .with_config_file("/dev/null");
+        struct Cleanup(crate::tmux::TmuxClient);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = self.0.kill_server();
+            }
+        }
+        let _cleanup = Cleanup(tmux.clone());
+        let first = tmux
+            .new_session("alpha", &std::env::temp_dir())
+            .expect("alpha");
+        let second = tmux
+            .new_session("beta", &std::env::temp_dir())
+            .expect("beta");
+        let target = tmux
+            .new_window(&second.id, Some("chosen"), None)
+            .expect("chosen window");
+        let untouched = tmux.list_windows(Some(&first.id)).expect("alpha windows");
+        let mut app = App::with_config(
+            &tmux,
+            Default::default(),
+            Config {
+                language: crate::ui::Language::Zh,
+                ..Config::default()
+            },
+            None,
+        );
+        let choose = |app: &mut App<'_>, slash: &str| {
+            app.open_resource_context_menu(Resource::Window(target.clone()), (5, 5));
+            let menu = app.desktop.context_menu.as_ref().expect("resource menu");
+            assert!(
+                menu.items
+                    .iter()
+                    .any(|item| item.view.label.contains("关闭"))
+            );
+            let action = menu
+                .items
+                .iter()
+                .find(|item| item.view.shortcut == slash)
+                .expect("slash equivalent")
+                .action
+                .clone();
+            app.execute_context_menu_action(action);
+        };
+        choose(&mut app, "/split");
+        let Some(View::Split(studio)) = app.views.top() else {
+            panic!("split draft")
+        };
+        assert_eq!(studio.anchor_session_id, second.id);
+        assert_eq!(studio.anchor_window_id.as_ref(), Some(&target.id));
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert_eq!(
+            tmux.list_windows(Some(&second.id))
+                .expect("unchanged")
+                .len(),
+            2
+        );
+
+        choose(&mut app, "/rename");
+        let Some(View::Form(form)) = app.views.top() else {
+            panic!("rename form")
+        };
+        assert_eq!(form.input.value(), "chosen");
+        let super::super::FormAction::Rename(Resource::Window(window)) = &form.action else {
+            panic!("window rename target")
+        };
+        assert_eq!(window.session_id, second.id);
+        assert_eq!(window.id, target.id);
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Char('u'),
+            KeyModifiers::CONTROL,
+        )));
+        for ch in "renamed".chars() {
+            app.handle_event(Event::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(
+            tmux.list_windows(Some(&first.id)).expect("untouched alpha"),
+            untouched
+        );
+        assert!(
+            tmux.list_windows(Some(&second.id))
+                .expect("renamed beta")
+                .iter()
+                .any(|window| window.id == target.id && window.name == "renamed")
+        );
+
+        choose(&mut app, "/kill");
+        assert!(matches!(app.views.top(), Some(View::Confirm(_))));
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(
+            tmux.list_windows(Some(&second.id))
+                .expect("cancelled close")
+                .iter()
+                .any(|window| window.id == target.id)
+        );
+    }
+
+    #[test]
     fn error_detection_and_selection_extraction_strip_ansi_and_respect_scroll() {
         let lines = vec![
             "\x1b[32mINFO\x1b[0m startup complete".to_owned(),
@@ -4070,6 +4468,8 @@ mod tests {
         sent_pastes: RefCell<Vec<(PaneId, String)>>,
         renamed_windows: RefCell<Vec<(WindowId, String)>>,
         capture: RefCell<Vec<String>>,
+        captured: RefCell<Vec<Target>>,
+        windows: RefCell<Option<Vec<Window>>>,
     }
 
     impl DesktopStubTmux {
@@ -4079,6 +4479,8 @@ mod tests {
                 sent_pastes: RefCell::new(Vec::new()),
                 renamed_windows: RefCell::new(Vec::new()),
                 capture: RefCell::new(vec!["$ ready".into()]),
+                captured: RefCell::default(),
+                windows: RefCell::default(),
             }
         }
     }
@@ -4121,6 +4523,9 @@ mod tests {
             Ok(())
         }
         fn list_windows(&self, _: Option<&SessionId>) -> TmuxResult<Vec<Window>> {
+            if let Some(windows) = self.windows.borrow().as_ref() {
+                return Ok(windows.clone());
+            }
             Ok(vec![Window {
                 id: WindowId::new("@1").expect("wid"),
                 session_id: SessionId::new("$1").expect("sid"),
@@ -4201,7 +4606,8 @@ mod tests {
         fn detach_client(&self, _: &str) -> TmuxResult<()> {
             Ok(())
         }
-        fn capture_pane(&self, _: &Target, _: usize) -> TmuxResult<Vec<String>> {
+        fn capture_pane(&self, target: &Target, _: usize) -> TmuxResult<Vec<String>> {
+            self.captured.borrow_mut().push(target.clone());
             Ok(self.capture.borrow().clone())
         }
         fn send_key_event(&self, id: &PaneId, key: KeyEvent) -> TmuxResult<()> {
@@ -4214,6 +4620,99 @@ mod tests {
                 .push((id.clone(), text.to_owned()));
             Ok(())
         }
+    }
+
+    fn windows(stub: &DesktopStubTmux, count: u32) -> Vec<Window> {
+        let sample = stub.list_windows(None).unwrap().remove(0);
+        (0..count)
+            .map(|index| Window {
+                id: WindowId::new(format!("@{}", index + 1)).unwrap(),
+                index,
+                active: index == 0,
+                ..sample.clone()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn expose_captures_visible_page_only_even_with_streaming_off() {
+        let stub = DesktopStubTmux::new();
+        let mut list = windows(&stub, 12);
+        let mut linked = list[0].clone();
+        linked.session_id = SessionId::new("$2").unwrap();
+        list.insert(0, linked);
+        stub.windows.replace(Some(list));
+        let mut app = App::with_config(
+            &stub,
+            Default::default(),
+            Config {
+                live_stream: false,
+                ..Config::default()
+            },
+            None,
+        );
+        stub.captured.borrow_mut().clear();
+        app.open_expose_view();
+        assert_eq!(stub.captured.take().len(), 8, "two links share a pane");
+        assert_eq!(app.next_poll_interval(ScreenMode::Fullscreen), None);
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::PageDown,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(stub.captured.take().len(), 4);
+        let Some(View::Expose(state)) = app.views.top() else {
+            panic!("expose")
+        };
+        assert_eq!(state.tiles[9].preview_lines, ["$ ready"]);
+        assert!(state.tiles[0].preview_lines.is_empty());
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+        assert_eq!(stub.captured.take().len(), 8);
+    }
+
+    #[test]
+    fn workspace_poll_tracks_selected_window_and_respects_input_and_inline() {
+        let stub = DesktopStubTmux::new();
+        let mut app = App::with_config(&stub, Default::default(), Config::default(), None);
+        let list = windows(&stub, 10);
+        stub.windows.replace(Some(list.clone()));
+        app.desktop.last_workspace_poll -= WORKSPACE_POLL_INTERVAL;
+        assert!(!app.poll_workspace(ScreenMode::Inline));
+        app.composer.set_value("@dev");
+        assert!(!app.poll_workspace(ScreenMode::Fullscreen));
+        assert_eq!(app.home_windows.len(), 1);
+        app.composer.set_value("");
+        assert!(app.poll_workspace(ScreenMode::Fullscreen));
+        assert_eq!(app.home_windows.len(), 10);
+        app.open_expose_view();
+        app.handle_event(Event::Key(KeyEvent::new(
+            KeyCode::PageDown,
+            KeyModifiers::NONE,
+        )));
+        let mut updated = list[1..].to_vec();
+        updated[8].name = "renamed elsewhere".into();
+        stub.windows.replace(Some(updated));
+        app.desktop.last_workspace_poll -= WORKSPACE_POLL_INTERVAL;
+        app.desktop.last_stream_poll -= EXPOSE_POLL_INTERVAL;
+        assert!(app.tick_live_frame(ScreenMode::Fullscreen));
+        let Some(View::Expose(state)) = app.views.top() else {
+            panic!("expose")
+        };
+        assert_eq!(state.page, 0);
+        assert_eq!(state.selected, 8);
+        assert_eq!(state.tiles[state.selected].window.name, "renamed elsewhere");
+        for _ in 0..4 {
+            assert!(!app.refresh_live_stream_dirty());
+        }
+        assert_eq!(
+            app.stream_interval(ScreenMode::Fullscreen),
+            Some(EXPOSE_POLL_INTERVAL * 3)
+        );
+        stub.capture.replace(vec!["new output".into()]);
+        assert!(app.refresh_live_stream_dirty());
+        assert_eq!(
+            app.stream_interval(ScreenMode::Fullscreen),
+            Some(EXPOSE_POLL_INTERVAL)
+        );
     }
 
     #[test]
@@ -4384,6 +4883,12 @@ mod tests {
             row: lang_rect.y,
             modifiers: KeyModifiers::NONE,
         })));
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: lang_rect.x,
+            row: lang_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
         assert!(app.theme().language.is_zh());
         assert!(app.desktop.has_active_toast());
         term.draw(|f| app.render(f))
@@ -4399,6 +4904,12 @@ mod tests {
             .expect("language toggle hit 2");
         app.handle_event(Event::Mouse(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
+            column: lang_rect2.x,
+            row: lang_rect2.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
             column: lang_rect2.x,
             row: lang_rect2.y,
             modifiers: KeyModifiers::NONE,
@@ -4435,7 +4946,7 @@ mod tests {
             assert!(app.desktop.home_split_ratio > DEFAULT_HOME_SPLIT_RATIO);
         }
 
-        // 3. Drag Matrix window onto Preview Card Left dock zone -> joins panes with `join_pane_ordered`!
+        // 3. Edge docking opens an editable layout draft without changing tmux.
         term.draw(|f| app.render(f)).expect("render before dock");
         let prev_rect = app.preview_rect.expect("preview rect");
         let second_win_hit = app
@@ -4470,11 +4981,16 @@ mod tests {
             row: prev_rect.y + prev_rect.height / 2,
             modifiers: KeyModifiers::NONE,
         }));
-        let panes_after_dock = tmux.list_panes(None).expect("list panes after dock");
         assert!(
-            panes_after_dock.iter().any(|p| p.left > 0),
-            "expected side-by-side docked pane after Left edge drop: {panes_after_dock:?}"
+            matches!(app.views.top(), Some(View::Split(_))),
+            "edge drop opens a draft"
         );
+        let panes_after_dock = tmux.list_panes(None).expect("list panes after draft");
+        assert!(
+            panes_after_dock.iter().all(|p| p.left == 0),
+            "drop must not join panes yet"
+        );
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
 
         // 4. Right-click opens floating context menu; Down wraps; Esc dismisses.
         term.draw(|f| app.render(f))
@@ -4506,6 +5022,12 @@ mod tests {
             row: expose_rect.y,
             modifiers: KeyModifiers::NONE,
         })));
+        app.handle_event(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: expose_rect.x,
+            row: expose_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
         assert!(matches!(app.views.top(), Some(View::Expose(_))));
         term.draw(|f| app.render(f))
             .expect("render Mission Control Expose wall");
@@ -4522,5 +5044,256 @@ mod tests {
         assert!(matches!(app.views.top(), Some(View::Confirm(_))));
         app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(matches!(app.views.top(), Some(View::Expose(_))));
+    }
+    struct ExposeFixture {
+        client: crate::tmux::TmuxClient,
+        _directory: tempfile::TempDir,
+    }
+
+    impl ExposeFixture {
+        fn new(count: usize) -> Self {
+            use std::process::Command;
+            let directory = tempfile::tempdir().expect("private socket dir");
+            let path = directory.path().join("socket");
+            let output = Command::new("tmux")
+                .args([
+                    "-S",
+                    path.to_str().expect("socket"),
+                    "-f",
+                    "/dev/null",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "group",
+                    "-n",
+                    "one",
+                    "/bin/sleep",
+                    "120",
+                ])
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .output()
+                .expect("private server");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            for n in 1..count {
+                let output = Command::new("tmux")
+                    .args([
+                        "-S",
+                        path.to_str().expect("socket"),
+                        "-f",
+                        "/dev/null",
+                        "new-window",
+                        "-d",
+                        "-t",
+                        "group:",
+                        "-n",
+                        &format!("w{n}"),
+                        "/bin/sleep",
+                        "120",
+                    ])
+                    .env_remove("TMUX")
+                    .env_remove("TMUX_PANE")
+                    .output()
+                    .expect("window");
+                assert!(output.status.success());
+            }
+            Self {
+                client: crate::tmux::TmuxClient::new(crate::tmux::SocketSpec::Path(path))
+                    .with_config_file("/dev/null"),
+                _directory: directory,
+            }
+        }
+        fn app(&self) -> App<'_> {
+            let mut app =
+                App::with_config(&self.client, Default::default(), Config::default(), None);
+            app.open_expose_view();
+            app
+        }
+    }
+
+    impl Drop for ExposeFixture {
+        fn drop(&mut self) {
+            let _ = self.client.kill_server();
+        }
+    }
+
+    fn expose_press(app: &mut App<'_>, code: KeyCode) {
+        app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn expose_marks_stage_a_draft_and_escape_preserves_native_windows() {
+        let fixture = ExposeFixture::new(4);
+        let before = fixture.client.list_panes(None).expect("panes");
+        for count in 2..=4 {
+            let mut app = fixture.app();
+            for n in 0..count {
+                expose_press(&mut app, KeyCode::Char('m'));
+                if n + 1 != count {
+                    expose_press(&mut app, KeyCode::Right);
+                }
+            }
+            let Some(View::Expose(state)) = app.views.top() else {
+                panic!("wall")
+            };
+            assert_eq!(state.marked.len(), count);
+            expose_press(&mut app, KeyCode::Char('g'));
+            let Some(View::Split(studio)) = app.views.top() else {
+                panic!("draft: {}", app.status)
+            };
+            assert_eq!(studio.root.leaf_count(), count);
+            assert!(
+                studio
+                    .root
+                    .leaves()
+                    .iter()
+                    .all(|(_, fill)| matches!(fill, SplitSlotFill::Window(_)))
+            );
+            assert!(app.exit.is_none());
+            assert_eq!(fixture.client.list_panes(None).expect("panes"), before);
+            expose_press(&mut app, KeyCode::Esc);
+            assert!(matches!(app.views.top(), Some(View::Expose(_))));
+            assert_eq!(fixture.client.list_panes(None).expect("panes"), before);
+        }
+    }
+
+    #[test]
+    fn expose_modifier_clicks_mark_ranges_without_arming_drag_or_handoff() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let fixture = ExposeFixture::new(6);
+        let mut app = fixture.app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("backend");
+        terminal.draw(|f| app.render(f)).expect("draw");
+        let hits = app.desktop.expose_hits.clone();
+        let mut click = |index: usize, modifiers| {
+            let rect = hits[index].rect;
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y + 1,
+                modifiers,
+            }));
+            app.handle_event(Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y + 1,
+                modifiers,
+            }));
+        };
+        click(0, KeyModifiers::CONTROL);
+        click(2, KeyModifiers::SHIFT);
+        let Some(View::Expose(state)) = app.views.top() else {
+            panic!("wall")
+        };
+        assert_eq!(state.marked.len(), 3);
+        assert!(app.desktop.drag.is_none());
+        assert!(app.exit.is_none());
+        terminal.draw(|f| app.render(f)).expect("draw marks");
+        let output = terminal.backend().to_string();
+        assert_eq!(output.matches("[x]").count(), 3, "{output}");
+        expose_press(&mut app, KeyCode::Char('M'));
+        let Some(View::Expose(state)) = app.views.top() else {
+            panic!("wall")
+        };
+        assert!(state.marked.is_empty());
+    }
+
+    #[test]
+    fn expose_marks_are_bounded_and_work_across_pages() {
+        let fixture = ExposeFixture::new(10);
+        let mut app = fixture.app();
+        for _ in 0..5 {
+            expose_press(&mut app, KeyCode::Char('m'));
+            expose_press(&mut app, KeyCode::Right);
+        }
+        let Some(View::Expose(state)) = app.views.top() else {
+            panic!("wall")
+        };
+        assert_eq!(state.marked.len(), 4);
+        assert!(
+            state
+                .status_note
+                .as_deref()
+                .is_some_and(|s| s.contains("four"))
+        );
+        expose_press(&mut app, KeyCode::Char('M'));
+        expose_press(&mut app, KeyCode::Char('m'));
+        expose_press(&mut app, KeyCode::PageDown);
+        expose_press(&mut app, KeyCode::Char('m'));
+        expose_press(&mut app, KeyCode::Char('r'));
+        let Some(View::Expose(state)) = app.views.top() else {
+            panic!("wall")
+        };
+        assert_eq!(state.marked.len(), 2);
+        assert_eq!(state.page, 1);
+        expose_press(&mut app, KeyCode::Char('g'));
+        let Some(View::Split(studio)) = app.views.top() else {
+            panic!("draft: {}", app.status)
+        };
+        assert_eq!(studio.root.leaf_count(), 2);
+    }
+
+    #[test]
+    fn expose_grouping_rejects_stale_multi_pane_and_duplicate_links() {
+        let fixture = ExposeFixture::new(3);
+        let mut app = fixture.app();
+        expose_press(&mut app, KeyCode::Char('m'));
+        expose_press(&mut app, KeyCode::Right);
+        expose_press(&mut app, KeyCode::Char('m'));
+        let windows = fixture.client.list_windows(None).expect("windows");
+        let panes = fixture
+            .client
+            .list_panes(Some(&windows[0].id))
+            .expect("panes");
+        let split = fixture
+            .client
+            .split_pane(&panes[0].id, SplitDirection::SideBySide)
+            .expect("split fixture");
+        let before = fixture.client.list_panes(None).expect("panes");
+        expose_press(&mut app, KeyCode::Char('g'));
+        assert!(matches!(app.views.top(), Some(View::Expose(_))));
+        assert!(app.status.contains("single-pane"), "{}", app.status);
+        assert_eq!(fixture.client.list_panes(None).expect("panes"), before);
+        fixture
+            .client
+            .kill_pane(&split.id)
+            .expect("restore single pane fixture");
+        fixture
+            .client
+            .kill_window(&windows[1].id)
+            .expect("remove marked window");
+        expose_press(&mut app, KeyCode::Char('g'));
+        assert!(matches!(app.views.top(), Some(View::Expose(_))));
+        assert!(app.status.contains("disappeared"), "{}", app.status);
+        // Validate links separately with a new single-pane fixture.
+        let fixture2 = ExposeFixture::new(2);
+        let session = fixture2.client.list_sessions().expect("sessions").remove(0);
+        let first = fixture2
+            .client
+            .list_windows(None)
+            .expect("windows")
+            .remove(0);
+        let second = fixture2
+            .client
+            .new_session("linked", std::path::Path::new("/tmp"))
+            .expect("session");
+        fixture2
+            .client
+            .link_window_link(&session.id, &first.id, &second.id)
+            .expect("link");
+        let mut app2 = fixture2.app();
+        let Some(View::Expose(mut state)) = app2.views.pop() else {
+            panic!("wall")
+        };
+        state.marked = vec![(session.id, first.id.clone()), (second.id, first.id)];
+        app2.views.push(View::Expose(state));
+        expose_press(&mut app2, KeyCode::Char('g'));
+        assert!(matches!(app2.views.top(), Some(View::Expose(_))));
+        assert!(app2.status.contains("same window"), "{}", app2.status);
+        assert!(app2.exit.is_none());
     }
 }

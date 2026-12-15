@@ -9,8 +9,12 @@
 
 use std::{
     collections::HashMap,
-    env, fs, io,
+    env, fs,
+    hash::{Hash, Hasher},
+    io,
+    io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -67,6 +71,23 @@ pub struct SnapshotSummary {
     pub session_count: usize,
     pub window_count: usize,
     pub pane_count: usize,
+    /// Revision of the actual listed file, used to reject stale UI actions.
+    pub revision: u64,
+}
+
+impl SnapshotSummary {
+    /// Distinguish renamed/imported files that share an editable snapshot name.
+    pub fn display_name(&self) -> String {
+        if self.path.file_stem().and_then(|s| s.to_str()) == Some(self.name.as_str()) {
+            self.name.clone()
+        } else {
+            format!(
+                "{} · {}",
+                self.path.file_name().unwrap_or_default().to_string_lossy(),
+                self.name
+            )
+        }
+    }
 }
 
 /// Summary returned by [`restore_snapshot`].
@@ -451,8 +472,43 @@ pub fn save_snapshot(dir: &Path, snapshot: &WorkspaceSnapshot) -> Result<PathBuf
             dir.display()
         )
     })?;
-    fs::write(&path, to_toml(snapshot))
-        .map_err(|err| format!("could not write snapshot `{}`: {err}", path.display()))?;
+    // Keep the previous snapshot intact until the replacement has been completely
+    // written and flushed. The temporary file lives on the same filesystem.
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let next = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temporary = dir.join(format!(".justmux-{}-{next}.tmp", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "could not stage snapshot `{}`: {err}",
+                    path.display()
+                ));
+            }
+        }
+    };
+    let result = (|| {
+        file.write_all(to_toml(snapshot).as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &path)
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(format!(
+            "could not write snapshot `{}`: {err}",
+            path.display()
+        ));
+    }
     Ok(path)
 }
 
@@ -492,7 +548,10 @@ pub fn list_snapshots(dir: &Path) -> Result<Vec<SnapshotSummary>, String> {
         if path.extension().and_then(|e| e.to_str()) != Some("toml") || !path.is_file() {
             continue;
         }
-        let Ok(snap) = load_snapshot_file(&path) else {
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(snap) = from_toml(&content) else {
             continue;
         };
         summaries.push(SnapshotSummary {
@@ -502,6 +561,7 @@ pub fn list_snapshots(dir: &Path) -> Result<Vec<SnapshotSummary>, String> {
             name: snap.name,
             path,
             created_epoch: snap.created_epoch,
+            revision: snapshot_revision(&content),
         });
     }
 
@@ -509,8 +569,57 @@ pub fn list_snapshots(dir: &Path) -> Result<Vec<SnapshotSummary>, String> {
         b.created_epoch
             .cmp(&a.created_epoch)
             .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
     });
     Ok(summaries)
+}
+
+/// Observe the named destination before displaying or accepting an overwrite.
+pub(crate) fn destination_revision(dir: &Path, name: &str) -> Result<Option<u64>, String> {
+    let path = snapshot_file_path(dir, name)?;
+    match fs::read_to_string(&path) {
+        Ok(content) => Ok(Some(snapshot_revision(&content))),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!(
+            "could not inspect snapshot `{}`: {err}",
+            path.display()
+        )),
+    }
+}
+
+fn snapshot_revision(content: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Load the file selected from a listing, rejecting changes since that listing.
+pub fn load_listed_snapshot(summary: &SnapshotSummary) -> Result<WorkspaceSnapshot, String> {
+    let content = fs::read_to_string(&summary.path).map_err(|err| {
+        format!(
+            "could not read snapshot `{}`: {err}",
+            summary.path.display()
+        )
+    })?;
+    if snapshot_revision(&content) != summary.revision {
+        return Err(format!(
+            "snapshot `{}` changed; refresh the list before continuing",
+            summary.path.display()
+        ));
+    }
+    from_toml(&content)
+}
+
+/// Delete the selected file, never deriving a filename from its editable name.
+/// Missing or changed files are reported instead of claiming a deletion succeeded.
+pub fn delete_listed_snapshot(summary: &SnapshotSummary) -> Result<(), String> {
+    load_listed_snapshot(summary)?;
+    fs::remove_file(&summary.path).map_err(|err| {
+        format!(
+            "could not delete snapshot `{}`: {err}",
+            summary.path.display()
+        )
+    })
 }
 
 /// Delete `<dir>/<name>.toml` if it exists. Returns `Ok(true)` if removed,
@@ -699,6 +808,7 @@ pub fn restore_snapshot(
             ));
         };
         let first_snap_win = &snap_session.windows[0];
+        let mut active_window = first_snap_win.active.then(|| first_window.id.clone());
         if !first_snap_win.name.is_empty()
             && first_window.name != first_snap_win.name
             && let Err(err) = tmux.rename_window(&first_window.id, &first_snap_win.name)
@@ -728,7 +838,7 @@ pub fn restore_snapshot(
 
         // Create remaining windows in this new session.
         for snap_win in snap_session.windows.iter().skip(1) {
-            restore_new_window(
+            let window_id = restore_new_window(
                 tmux,
                 &created_session.id,
                 &snap_session.path,
@@ -736,6 +846,17 @@ pub fn restore_snapshot(
                 &fallback_dir,
                 &mut report,
             )?;
+            if snap_win.active {
+                active_window = Some(window_id);
+            }
+        }
+        if let Some(window_id) = active_window
+            && let Err(err) = tmux.select_window(&created_session.id, &window_id)
+        {
+            report.warnings.push(format!(
+                "could not restore active window in session `{}`: {err}",
+                snap_session.name
+            ));
         }
     }
 
@@ -749,7 +870,7 @@ fn restore_new_window(
     snap_win: &SnapshotWindow,
     fallback_dir: &Path,
     report: &mut RestoreReport,
-) -> Result<(), String> {
+) -> Result<crate::tmux::WindowId, String> {
     let first_raw_cwd = snap_win
         .panes
         .first()
@@ -768,7 +889,7 @@ fn restore_new_window(
         .list_panes(Some(&window.id))
         .map_err(|err| format!("failed to list panes for window `{}`: {err}", snap_win.name))?;
     let Some(first_pane) = panes.into_iter().next() else {
-        return Ok(());
+        return Ok(window.id);
     };
     report.panes_created += 1;
 
@@ -780,7 +901,8 @@ fn restore_new_window(
         snap_win,
         fallback_dir,
         report,
-    )
+    )?;
+    Ok(window.id)
 }
 
 fn populate_window_panes(

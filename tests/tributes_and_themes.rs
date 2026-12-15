@@ -727,6 +727,13 @@ fn at_mentions_ctrl_p_ctrl_k_and_live_previews_in_picker_resume_and_confirm() {
             .contains("/resume")
     );
     key(&mut app, KeyCode::Esc);
+    assert!(
+        render_app(&mut app, 80, 16)
+            .backend()
+            .to_string()
+            .contains("JustMux commands")
+    );
+    key(&mut app, KeyCode::Esc);
 
     type_text(&mut app, "abcd");
     key(&mut app, KeyCode::Left);
@@ -737,7 +744,7 @@ fn at_mentions_ctrl_p_ctrl_k_and_live_previews_in_picker_resume_and_confirm() {
     assert!(composer_screen.contains("abZ"), "{composer_screen}");
     key(&mut app, KeyCode::Esc);
 
-    // Ctrl+P navigates Up inside ThemePicker without stealing focus; Ctrl+K reverts preview and opens `/`.
+    // Ctrl+P navigates Up inside ThemePicker without stealing focus; Ctrl+K overlays `/` without discarding a preview.
     app.set_theme(Theme::default().with_preset(ThemePreset::AntigravityAurora));
     type_text(&mut app, "/theme");
     key(&mut app, KeyCode::Enter);
@@ -748,8 +755,11 @@ fn at_mentions_ctrl_p_ctrl_k_and_live_previews_in_picker_resume_and_confirm() {
     key_mod(&mut app, KeyCode::Char('p'), KeyModifiers::CONTROL);
     assert_eq!(app.theme().preset, ThemePreset::CodexEmerald);
     key_mod(&mut app, KeyCode::Char('k'), KeyModifiers::CONTROL);
-    assert_eq!(app.theme().preset, ThemePreset::AntigravityAurora);
+    assert_eq!(app.theme().preset, ThemePreset::CodexEmerald);
     key(&mut app, KeyCode::Esc);
+    assert_eq!(app.theme().preset, ThemePreset::CodexEmerald);
+    key(&mut app, KeyCode::Esc);
+    assert_eq!(app.theme().preset, ThemePreset::AntigravityAurora);
 
     // `@` opens `@ Targets` drawer and Tab completes, `@codex-api` attaches on Enter.
     type_text(&mut app, "@cod");
@@ -1163,21 +1173,22 @@ fn fullscreen_mouse_scroll_and_clicks_navigate_and_respect_mouse_flag() {
         .into_iter()
         .next()
         .expect("alpha window 0");
-    let sent = Command::new("tmux")
-        .args([
-            "-L",
-            &server.socket,
-            "send-keys",
-            "-t",
-            &s1_w0.id.to_string(),
-            "seq -f 'MOUSE_PREV_%02g' 1 30",
-            "Enter",
-        ])
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .output()
-        .expect("send-keys to alpha");
-    assert!(sent.status.success());
+    // Start the producer directly on this private fixture. Sending a command
+    // before an interactive shell has finished loading its rc files can lose it.
+    let sent = server.tmux(&[
+        "respawn-pane",
+        "-k",
+        "-t",
+        s1_w0.id.as_str(),
+        "/bin/sh",
+        "-c",
+        "seq -f 'MOUSE_PREV_%02g' 1 30; exec sleep 60",
+    ]);
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
     wait_for_pane_text(
         &server.client,
         &Target::Window(s1.id.clone(), s1_w0.id),
@@ -1255,12 +1266,22 @@ fn fullscreen_mouse_scroll_and_clicks_navigate_and_respect_mouse_flag() {
         rename_tab_col,
         rename_tab_row,
     ));
+    matrix_app.handle_event(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        rename_tab_col,
+        rename_tab_row,
+    ));
     let rename_tab_screen = render_app(&mut matrix_app, 100, 24).backend().to_string();
     assert!(rename_tab_screen.contains("RENAME"), "{rename_tab_screen}");
     let (resume_tab_col, resume_tab_row) =
         find_buffer_text(matrix_term.backend().buffer(), "Resume").expect("Resume tab");
     matrix_app.handle_event(mouse_event(
         MouseEventKind::Down(MouseButton::Left),
+        resume_tab_col,
+        resume_tab_row,
+    ));
+    matrix_app.handle_event(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
         resume_tab_col,
         resume_tab_row,
     ));
@@ -2228,6 +2249,11 @@ fn split_studio_interactive_2x2_mouse_and_apply_layout() {
         h_col,
         h_row,
     ));
+    app.handle_event(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
+        h_col,
+        h_row,
+    ));
     let t2 = render_app(&mut app, 120, 32);
     let s2 = t2.backend().to_string();
     assert!(s2.contains("#1"), "{s2}");
@@ -2237,6 +2263,11 @@ fn split_studio_interactive_2x2_mouse_and_apply_layout() {
     let (v_col, v_row) = find_buffer_text(t2.backend().buffer(), "[v]").expect("[v] button");
     app.handle_event(mouse_event(
         MouseEventKind::Down(MouseButton::Left),
+        v_col,
+        v_row,
+    ));
+    app.handle_event(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
         v_col,
         v_row,
     ));
@@ -2308,6 +2339,11 @@ fn split_studio_interactive_2x2_mouse_and_apply_layout() {
             .expect("[Enter] Apply & Enter button");
     app.handle_event(mouse_event(
         MouseEventKind::Down(MouseButton::Left),
+        apply_col,
+        apply_row,
+    ));
+    app.handle_event(mouse_event(
+        MouseEventKind::Up(MouseButton::Left),
         apply_col,
         apply_row,
     ));
@@ -2400,7 +2436,7 @@ fn split_studio_multi_pane_label_and_vanished_window_recovery() {
     key(&mut app, KeyCode::Enter);
 
     let en_screen = render_app(&mut app, 120, 32).backend().to_string();
-    assert!(en_screen.contains("2p · active pane"), "{en_screen}");
+    assert!(en_screen.contains("2p · choose source pane"), "{en_screen}");
 
     let saved = app.theme();
     app.set_theme(Theme {
@@ -2408,7 +2444,7 @@ fn split_studio_multi_pane_label_and_vanished_window_recovery() {
         ..saved
     });
     let zh_screen = render_app(&mut app, 120, 32).backend().to_string();
-    assert!(zh_screen.contains("2p · 仅迁活跃窗格"), "{zh_screen}");
+    assert!(zh_screen.contains("2p · 选择来源窗格"), "{zh_screen}");
     app.set_theme(saved);
 
     // Stage #1 = main, #2 = worker, then destroy worker externally before Apply.
@@ -2478,21 +2514,20 @@ fn split_studio_lazy_preview_captures_beyond_initial_24_windows() {
         .select(&Target::Window(session.id.clone(), w0.id.clone()))
         .expect("select w0");
 
-    let out = Command::new("tmux")
-        .args([
-            "-L",
-            &server.socket,
-            "send-keys",
-            "-t",
-            w25.id.as_str(),
-            "printf '__LAZY_25_' && printf 'DONE__\\n'",
-            "Enter",
-        ])
-        .env_remove("TMUX")
-        .env_remove("TMUX_PANE")
-        .output()
-        .expect("send-keys to w25");
-    assert!(out.status.success());
+    let out = server.tmux(&[
+        "respawn-pane",
+        "-k",
+        "-t",
+        w25.id.as_str(),
+        "/bin/sh",
+        "-c",
+        "echo __LAZY_25_DONE__; exec sleep 60",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     wait_for_pane_text(
         &server.client,
         &Target::Window(session.id.clone(), w25.id.clone()),

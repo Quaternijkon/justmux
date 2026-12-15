@@ -6,6 +6,25 @@ They complement the automated test suite; they are not run by CI.
 The repeatable PTY version is `python3 scripts/pty_smoke.py`; it uses a fresh
 socket, a 100x30 xterm PTY, deadline based reads, and cleanup on every path.
 
+### Command drawer and desktop interactions
+
+The automated `desktop_flow` smoke check drives the release binary with SGR mouse
+reports, terminal focus loss, nested Exposé and Quick Look, and draft cancellation.
+Use the following additional checks on a private socket when verifying a terminal
+emulator or an SSH client by hand.
+
+- [ ] On Home, type `/`, hover over `/split` and click it. Check that the row
+  stays still, the underlying window selection stays put and the target step
+  names the correct window. Click the command label to return to the same row.
+- [ ] Right-click a window, select `/split`, choose another window and drag
+  the divider. Temporarily open `/`, cancel and verify the ratio is unchanged.
+- [ ] In `/expose`, drag one tile to another tile's edge. Confirm both previews
+  appear before release. Cancel and compare the pane IDs and dimensions.
+- [ ] Use Space to browse previews. Mark windows with `m` and Ctrl/Shift-click,
+  press `g` to stage them and cancel to return to the same marked windows.
+
+### General terminal checks
+
 1. Build with `cargo build --release` and run `./target/release/jm` from a normal
    shell. Confirm it launches in the Fullscreen studio by default (`1049h`) with
    8 quick commands, up to 6 Live Workspaces, and an embedded Active Workspace

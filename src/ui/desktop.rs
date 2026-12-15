@@ -97,6 +97,7 @@ pub struct ExposeTileView<'a> {
     pub sparkline: &'a [u8],
     pub flags: WindowStatusFlags,
     pub selected: bool,
+    pub marked: bool,
     pub hovered: bool,
     pub hovered_control: Option<TileControl>,
     pub pip_active: bool,
@@ -111,6 +112,7 @@ pub struct ExposeView<'a> {
     pub page: usize,
     pub total_pages: usize,
     pub total_windows: usize,
+    pub marked_count: usize,
     pub pip_active: bool,
     pub status_note: Option<&'a str>,
 }
@@ -817,6 +819,8 @@ fn render_expose_tile(
     let zh = theme.language.is_zh() && !theme.ascii;
     let border_color = if tile.pip_active {
         theme.success
+    } else if tile.marked {
+        theme.warning
     } else if tile.selected {
         theme.accent
     } else if tile.hovered {
@@ -826,12 +830,12 @@ fn render_expose_tile(
     };
     let border_type = if theme.ascii {
         BorderType::Plain
-    } else if tile.pip_active || tile.selected {
+    } else if tile.pip_active || tile.selected || tile.marked {
         BorderType::Thick
     } else {
         BorderType::Rounded
     };
-    let border_style = if tile.pip_active || tile.selected || tile.hovered {
+    let border_style = if tile.pip_active || tile.selected || tile.hovered || tile.marked {
         theme.style(border_color).add_modifier(Modifier::BOLD)
     } else {
         theme.style(border_color)
@@ -843,7 +847,8 @@ fn render_expose_tile(
     let top_budget = usize::from(area.width.saturating_sub(2)).saturating_sub(ctrl_reserve);
 
     let title_raw = format!(
-        " {}:{} {}",
+        " {}{}:{} {}",
+        if tile.marked { "[x] " } else { "" },
         single_line(tile.session_name),
         tile.window_index,
         single_line(tile.window_name)
@@ -1031,8 +1036,12 @@ pub(super) fn render_subview_expose(
         return render_compact_expose(frame, card_inner, view, theme);
     }
     let zh = theme.language.is_zh() && !theme.ascii;
-    let [head_area, grid_area] =
-        Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(card_inner);
+    let [head_area, selection_area, grid_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(2),
+    ])
+    .areas(card_inner);
 
     let bg = theme.pill_bg();
     let title = if theme.ascii {
@@ -1081,6 +1090,35 @@ pub(super) fn render_subview_expose(
         }
     }
     frame.render_widget(Paragraph::new(Line::from(head_spans)), head_area);
+    let selection_hint = if selection_area.width < 70 {
+        if zh {
+            format!("m 标记 · g 草稿 · M 清空 · {}/4", view.marked_count)
+        } else {
+            format!("m Mark | g Draft | M Clear | {}/4", view.marked_count)
+        }
+    } else if zh {
+        format!(
+            "已标记 {} / 4 · m 标记 · Ctrl/Shift+单击多选 · g 分组草稿 · M 清空",
+            view.marked_count
+        )
+    } else {
+        format!(
+            "Marked {} / 4 · m Mark · Ctrl/Shift-click Select · g Group draft · M Clear",
+            view.marked_count
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(truncate_to_width(
+            &theme.adapt(&selection_hint),
+            usize::from(selection_area.width),
+        ))
+        .style(theme.style(if view.marked_count > 0 {
+            theme.warning
+        } else {
+            theme.muted
+        })),
+        selection_area,
+    );
 
     // Clickable `[Send Esc]` button on top-right when PIP is active inside Exposé.
     if view.pip_active {
@@ -1190,7 +1228,8 @@ pub(super) fn render_compact_expose(
             theme.style(theme.text)
         };
         let line = format!(
-            "{marker} {}:{} {}",
+            "{marker} {}{}:{} {}",
+            if tile.marked { "[x] " } else { "" },
             single_line(tile.session_name),
             tile.window_index,
             single_line(tile.window_name)
@@ -1347,7 +1386,7 @@ fn render_context_menu(
         .max()
         .unwrap_or(18);
     let title_w = theme.adapt(menu.title).width() + 6;
-    let desired_w = max_item_w.max(title_w).clamp(20, 48);
+    let desired_w = max_item_w.max(title_w).clamp(20, 60);
     let max_w = usize::from(bounds.width.saturating_sub(2))
         .max(12)
         .min(usize::from(bounds.width));
@@ -1411,11 +1450,24 @@ fn render_context_menu(
     let div_ch = if theme.ascii { "-" } else { "─" };
     let mut row_y = inner.y;
 
-    for (idx, item) in menu.items.iter().enumerate() {
+    // Keep the selected command visible in short popups, including the last
+    // destructive action. Hit regions retain indices from the full menu.
+    let mut first = 0;
+    let mut selected_row = 0;
+    for (index, item) in menu.items.iter().enumerate().take(clamped_sel + 1) {
+        selected_row += usize::from(index > 0 && item.divider_before) + 1;
+    }
+    while selected_row > usize::from(inner.height) && first < clamped_sel {
+        selected_row = selected_row.saturating_sub(1);
+        first += 1;
+        selected_row = selected_row.saturating_sub(usize::from(menu.items[first].divider_before));
+    }
+
+    for (idx, item) in menu.items.iter().enumerate().skip(first) {
         if row_y >= inner.bottom() {
             break;
         }
-        if idx > 0 && item.divider_before {
+        if idx > first && item.divider_before {
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     div_ch.repeat(usize::from(inner.width)),
@@ -1877,6 +1929,138 @@ pub fn render_desktop_overlays(
     layout
 }
 
+/// Preview the complete proposed layout while a drag is still in flight.
+/// The input is a cached draft and ANSI captures, never a live tmux mutation.
+pub fn render_predictive_dock(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    canvas: Option<&super::SplitCanvasNode<'_>>,
+    error: Option<&str>,
+    theme: Theme,
+) {
+    let area = area.intersection(frame.area());
+    if area.width < 6 || area.height < 3 {
+        return;
+    }
+    frame.render_widget(Clear, area);
+    let valid = canvas.is_some();
+    let title = if valid {
+        theme.tr(
+            " Layout preview · release to edit ",
+            " 布局预览 · 松开编辑 ",
+        )
+    } else {
+        theme.tr(" Cannot dock here ", " 无法停靠 ")
+    };
+    let color = if valid { theme.accent } else { theme.warning };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(if theme.ascii {
+            BorderType::Plain
+        } else {
+            BorderType::Rounded
+        })
+        .border_style(theme.style(color).add_modifier(Modifier::BOLD))
+        .title(Line::from(Span::styled(
+            theme.adapt(title),
+            theme.style(color),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if let Some(canvas) = canvas {
+        let [body, hint] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+        render_predictive_canvas(frame, body, canvas, theme);
+        frame.render_widget(
+            Paragraph::new(theme.adapt(theme.tr(
+                "Enter applies after release · Esc cancels",
+                "松开后 Enter 应用 · Esc 取消",
+            )))
+            .style(theme.style(theme.muted)),
+            hint,
+        );
+    } else {
+        frame.render_widget(
+            Paragraph::new(theme.adapt(error.unwrap_or_default()))
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .style(theme.style(theme.warning)),
+            inner,
+        );
+    }
+}
+
+fn render_predictive_canvas(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    node: &super::SplitCanvasNode<'_>,
+    theme: Theme,
+) {
+    if area.is_empty() {
+        return;
+    }
+    match node {
+        super::SplitCanvasNode::Split {
+            horizontal,
+            ratio,
+            first,
+            second,
+        } => {
+            let direction = if *horizontal {
+                ratatui::layout::Direction::Horizontal
+            } else {
+                ratatui::layout::Direction::Vertical
+            };
+            let ratio = (*ratio).clamp(20, 80);
+            let [a, b] = Layout::new(
+                direction,
+                [
+                    Constraint::Percentage(ratio),
+                    Constraint::Percentage(100 - ratio),
+                ],
+            )
+            .areas(area);
+            render_predictive_canvas(frame, a, first, theme);
+            render_predictive_canvas(frame, b, second, theme);
+        }
+        super::SplitCanvasNode::Pane(pane) => {
+            let title = format!(" {} ", pane.title);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_type(if theme.ascii {
+                    BorderType::Plain
+                } else {
+                    BorderType::Rounded
+                })
+                .border_style(theme.style(if pane.selected {
+                    theme.accent
+                } else {
+                    theme.muted
+                }))
+                .title(truncate_to_width(
+                    &theme.adapt(&title),
+                    usize::from(area.width.saturating_sub(2)),
+                ));
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            let end = pane.preview_lines.len().saturating_sub(pane.preview_scroll);
+            let start = end.saturating_sub(usize::from(inner.height));
+            let lines: Vec<_> = pane.preview_lines[start..end]
+                .iter()
+                .map(|line| parse_ansi_preview_line(line, usize::from(inner.width), theme))
+                .collect();
+            if lines.is_empty() {
+                frame.render_widget(
+                    Paragraph::new(theme.adapt(theme.tr("Preview unavailable", "暂无预览")))
+                        .style(theme.style(theme.muted)),
+                    inner,
+                );
+            } else {
+                frame.render_widget(Paragraph::new(lines), inner);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{
@@ -2016,6 +2200,7 @@ mod tests {
                     ..WindowStatusFlags::default()
                 },
                 selected: true,
+                marked: false,
                 hovered: false,
                 hovered_control: Some(TileControl::Pip),
                 pip_active: true,
@@ -2034,6 +2219,7 @@ mod tests {
                     ..WindowStatusFlags::default()
                 },
                 selected: false,
+                marked: true,
                 hovered: true,
                 hovered_control: Some(TileControl::Close),
                 pip_active: false,
@@ -2059,6 +2245,7 @@ mod tests {
                 selected: 0,
                 page: 0,
                 total_pages: 2,
+                marked_count: 1,
                 total_windows: 11,
                 pip_active: true,
                 status_note: None,
@@ -2117,6 +2304,64 @@ mod tests {
             })
             .expect("draw compact expose");
         assert_eq!(clayout.expose_tile_hits.len(), 2);
+    }
+
+    #[test]
+    fn short_context_menu_keeps_selected_command_visible_and_clickable() {
+        let items = (0..18)
+            .map(|index| ContextMenuItemView {
+                label: format!("Window action {index}"),
+                icon: String::new(),
+                shortcut: if index == 17 { "/kill" } else { "/resume" }.into(),
+                danger: index == 17,
+                divider_before: index % 2 == 0,
+                enabled: true,
+            })
+            .collect::<Vec<_>>();
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("menu terminal");
+        let mut hits = Vec::new();
+        terminal
+            .draw(|frame| {
+                let (_, next) = render_context_menu(
+                    frame,
+                    frame.area(),
+                    &ContextMenuView {
+                        title: "chosen window",
+                        anchor: (38, 9),
+                        items: &items,
+                        selected: 17,
+                        dim_backdrop: true,
+                    },
+                    Theme::default(),
+                );
+                hits = next;
+            })
+            .expect("short menu");
+        assert!(hits.iter().any(|(_, index)| *index == 17));
+        assert!(hits[0].1 > 0);
+        let text = buffer_logical_text(terminal.backend().buffer());
+        assert!(
+            text.contains("/kill") && text.contains("Window action 17"),
+            "{text}"
+        );
+        terminal
+            .draw(|frame| {
+                let (_, next) = render_context_menu(
+                    frame,
+                    frame.area(),
+                    &ContextMenuView {
+                        title: "chosen window",
+                        anchor: (38, 9),
+                        items: &items,
+                        selected: 0,
+                        dim_backdrop: true,
+                    },
+                    Theme::default(),
+                );
+                hits = next;
+            })
+            .expect("return to first row");
+        assert_eq!(hits[0].1, 0);
     }
 
     #[test]

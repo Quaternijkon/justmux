@@ -70,7 +70,7 @@ Section headers are optional (`[ui]`, `[general]`, `[display]`, `[terminal]`, an
 | `theme` | string | `"aurora"` | `"aurora"`, `"codex"`, `"claude"`, `"matrix"`, `"classic"` (plus full names like `"Antigravity Aurora"`, `"Codex Emerald"`, `"Claude Warmth"`, `"Cyber Matrix"`) | Immediate / live |
 | `composer_mode` | string | `"command-jump"` | `"command-jump"` (`"command"`, `"jump"`, `"default"`), `"live-radar"` (`"radar"`), `"quick-launch"` (`"quick"`, `"launch"`) | Immediate / live |
 | `live_preview` | bool | `true` | `true`, `false` (alias `preview`) | Immediate / live |
-| `live_stream` | bool | `true` | `true`, `false` (section `[ui]`, aliases `auto_refresh`, `stream_preview`; env `JUSTMUX_LIVE_STREAM` accepting `true`/`false`/`1`/`0`/`on`/`off`/`yes`/`no`). Adaptively refreshes Fullscreen previews (`400ms`), Mission Control `/expose` (`250ms`), and Live PIP (`80ms`) using content-hash dirty checking so unchanged output skips redraws; **strictly disabled in `--inline` mode** so inline terminals emit 0 idle bytes | Immediate / live |
+| `live_stream` | bool | `true` | `true`, `false` (section `[ui]`, aliases `auto_refresh`, `stream_preview`; env `JUSTMUX_LIVE_STREAM` accepting `true`/`false`/`1`/`0`/`on`/`off`/`yes`/`no`). Refreshes Fullscreen previews (`400ms`), visible Mission Control `/expose` tiles (`250ms`, backing off to `750ms` after four unchanged samples), and Live PIP (`80ms`) using content-hash dirty checking so unchanged output skips redraws; **strictly disabled in `--inline` mode** so inline terminals emit 0 idle bytes | Immediate / live |
 | `emblem_mode` | string / bool | `"spin"` | `"static"` (`"off"`), `"spin"` (rotating Braille cutout), `"inverted-spin"` (`"inverted"`, `"reverse-spin"` — rotating Braille inverted core); legacy booleans `true`/`false` and aliases `"hydra_mode"`, `"emblem_spin"`, `"hydra_spin"`, `"rotate_emblem"`, `"animate_emblem"` accepted; env `JUSTMUX_EMBLEM_MODE` / `JUSTMUX_EMBLEM_SPIN` | Immediate / live |
 | `mouse` | bool | `true` | `true`, `false` (mouse capture is only active when `screen_mode = "fullscreen"`) | Startup / next launch |
 | `inline_height` | integer | `16` | `8` through `40` rows (out-of-range values inside `config.toml` return a validation error) | Startup / next launch |
@@ -106,6 +106,10 @@ You do not need to edit TOML by hand (in the Home workspace, press `Tab` or clic
   - `Enter`: apply the highlighted preset for the current session
   - `s`: apply the highlighted preset **and** persist it to `config.toml`
   - `Esc`: revert to the previous theme
+
+## Workspace refresh
+
+With live streaming enabled, fullscreen Home with live previews and the Mission Control wall periodically check for changes made by other clients. Selection follows the same session and window IDs when possible. Refresh pauses while editing, dragging, or using Live PIP to avoid moving targets. The wall captures only the current page and loads each new page on demand even when live streaming is off. Press `r` on the wall to refresh immediately.
 
 ## Mouse Behavior & Safety
 

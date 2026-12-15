@@ -344,9 +344,7 @@ fn run_tui(tmux: &TmuxClient, options: AppOptions, loaded: LoadedConfig) -> Resu
             let mut current = first;
             for index in 0..64 {
                 resized |= matches!(current, Event::Resize(_, _));
-                if redraw_event(&current)
-                    && (matches!(current, Event::Resize(_, _)) || app.handle_event(current))
-                {
+                if redraw_event(&current) && app.handle_event(current) {
                     changed = true;
                 }
                 if index == 63 || app.exit().is_some() || !event::poll(Duration::ZERO)? {
@@ -383,7 +381,8 @@ fn redraw_event(event: &Event) -> bool {
                 | MouseEventKind::ScrollUp
                 | MouseEventKind::ScrollDown
         ),
-        Event::FocusGained | Event::FocusLost => false,
+        Event::FocusGained => false,
+        Event::FocusLost => true,
     }
 }
 
@@ -430,7 +429,7 @@ mod tests {
     fn focus_and_key_release_events_do_not_trigger_redraws() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
         assert!(!redraw_event(&Event::FocusGained));
-        assert!(!redraw_event(&Event::FocusLost));
+        assert!(redraw_event(&Event::FocusLost));
         let key = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
         assert!(redraw_event(&Event::Key(key)));
         assert!(!redraw_event(&Event::Key(KeyEvent {

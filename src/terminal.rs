@@ -2,7 +2,10 @@
 use anyhow::{Context, Result};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture},
+    event::{
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture,
+    },
     execute,
     terminal::{
         Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -173,6 +176,7 @@ fn write_enter(output: &mut impl Write, mode: ScreenMode, mouse_active: bool) ->
             EnterAlternateScreen,
             EnableBracketedPaste,
             EnableMouseCapture,
+            EnableFocusChange,
             Hide
         ),
         (ScreenMode::Fullscreen, false) => {
@@ -195,6 +199,7 @@ fn write_restore(
                 // neither tmux nor the user's shell inherits mouse capture.
                 execute!(
                     output,
+                    DisableFocusChange,
                     DisableMouseCapture,
                     DisableBracketedPaste,
                     Show,

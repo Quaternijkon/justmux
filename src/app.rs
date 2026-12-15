@@ -1,7 +1,10 @@
 //! Application state and keyboard focus. Views never handle keys below the top
 //! of the stack; all tmux mutations happen here, outside the rendering layer.
+mod buttons;
 mod controller;
 mod desktop;
+mod drawer;
+mod quick_look;
 mod resume;
 mod split;
 
@@ -45,7 +48,7 @@ use crate::{
         PreviewAction, SashId, SnapshotRowView, SnapshotsView, SplitCanvasNode,
         SplitCanvasPaneView, SplitStudioView, SplitToolbarButton, SplitWindowRowView,
         SubviewContent, TargetScope, TextInput, Theme, ThemePreset, ToastKind, WorkspaceHomeSpec,
-        WorkspaceSubviewSpec, render_workspace_home, render_workspace_subview,
+        WorkspaceSubviewSpec, render_workspace_home_target, render_workspace_subview,
     },
 };
 
@@ -424,7 +427,14 @@ enum FormAction {
     RenamePaneTitle(Pane),
     SendCommandToPane(Pane),
     NewBufferContent,
-    SaveSnapshotName { session_filter: Option<SessionId> },
+    SaveSnapshotName {
+        session_filter: Option<SessionId>,
+    },
+    ReplaceSnapshot {
+        name: String,
+        session_filter: Option<SessionId>,
+        revision: u64,
+    },
 }
 #[derive(Debug, Clone)]
 struct Form {
@@ -449,6 +459,7 @@ enum ResourceAction {
     DetachOthers,
     SaveSnapshot,
     Close,
+    UnlinkWindow,
     EditInSplitStudio,
     LayoutAndResize,
     ToggleSyncPanes,
@@ -611,7 +622,10 @@ pub struct App<'a> {
     composer: TextInput,
     matcher: FuzzyMatcher,
     palette_selected: usize,
+    drawer: drawer::DrawerState,
+    quick_look: quick_look::QuickLookState,
     views: ViewStack,
+    help_scroll: ui::HelpScroll,
     status: String,
     directory: Option<String>,
     theme: Theme,
@@ -693,7 +707,10 @@ impl<'a> App<'a> {
             composer: TextInput::default(),
             matcher: FuzzyMatcher::new(),
             palette_selected: 0,
+            drawer: drawer::DrawerState::default(),
+            quick_look: quick_look::QuickLookState::default(),
             views: ViewStack::default(),
+            help_scroll: ui::HelpScroll::default(),
             status: String::new(),
             directory: working_directory_label(),
             theme,
@@ -811,8 +828,17 @@ impl<'a> App<'a> {
         if let Some(changed) = self.try_handle_live_pip_event(&event) {
             return changed;
         }
-        if let Event::Resize(_, _) = event {
+        if matches!(event, Event::FocusLost | Event::Resize(..)) {
+            self.cancel_pointer();
+        }
+        if let Some(changed) = self.handle_quick_look_event(&event) {
+            return changed;
+        }
+        if matches!(event, Event::FocusLost | Event::Resize(..)) {
             return true;
+        }
+        if let Some(changed) = self.handle_drawer_event(&event) {
+            return changed;
         }
         if let Event::Paste(text) = event {
             if let Some(rename) = self.desktop.inline_rename.as_mut() {
@@ -841,10 +867,20 @@ impl<'a> App<'a> {
             self.exit = Some(Exit::Quit);
             return true;
         }
+        if key.code == KeyCode::Esc && self.cancel_pointer() {
+            return true;
+        }
         if self.desktop.inline_rename.is_some() {
             return self.handle_inline_rename_key(key);
         }
         if self.desktop.context_menu.is_some() && self.handle_context_menu_key(key) {
+            return true;
+        }
+        if key.code == KeyCode::Char('/')
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && self.is_non_text_context()
+        {
+            self.open_universal_palette();
             return true;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL)
@@ -901,6 +937,20 @@ impl<'a> App<'a> {
             return true;
         }
         if self.handle_preview_search_key(key) {
+            return true;
+        }
+        if key.code == KeyCode::Esc
+            && let Some(View::Split(studio)) = self.views.0.last_mut()
+            && studio.pane_choice.take().is_some()
+        {
+            studio.sync_cursor_to_selected_slot();
+            self.status = self
+                .theme
+                .tr(
+                    "Pane choice cancelled. Split draft preserved.",
+                    "已取消窗格选择，分屏草稿已保留。",
+                )
+                .into();
             return true;
         }
         if key.code == KeyCode::Esc {
@@ -961,9 +1011,31 @@ impl<'a> App<'a> {
             }
             Some(View::Config { selected }) => self.config_key(selected, key),
             Some(View::Tribute { id, step }) => self.tribute_key(id, step, key),
-            Some(View::Help) => self.views.push(View::Help),
+            Some(View::Help) => {
+                self.help_key(key);
+                self.views.push(View::Help);
+            }
         }
         true
+    }
+
+    fn open_help(&mut self) {
+        self.help_scroll = ui::HelpScroll::default();
+        self.views.push(View::Help);
+    }
+
+    fn help_key(&mut self, key: KeyEvent) {
+        let page = self.help_scroll.page_rows.saturating_sub(1).max(1);
+        self.help_scroll.offset = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.help_scroll.offset.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.help_scroll.offset.saturating_add(1),
+            KeyCode::PageUp => self.help_scroll.offset.saturating_sub(page),
+            KeyCode::PageDown | KeyCode::Char(' ') => self.help_scroll.offset.saturating_add(page),
+            KeyCode::Home => 0,
+            KeyCode::End => self.help_scroll.max_offset,
+            _ => self.help_scroll.offset,
+        }
+        .min(self.help_scroll.max_offset);
     }
 
     fn should_ctrl_p_open_palette(&self) -> bool {
@@ -1001,21 +1073,6 @@ impl<'a> App<'a> {
                 | View::Confirm(_),
             ) => false,
         }
-    }
-
-    fn open_universal_palette(&mut self) {
-        self.preview_search.reset();
-        while let Some(view) = self.views.pop() {
-            if let View::ThemePicker { initial, .. } = view {
-                self.theme = self.theme.with_preset(initial);
-            }
-        }
-        self.config_note = None;
-        self.composer.set_value("/");
-        self.palette_selected = 0;
-        self.mention_selected = 0;
-        self.status.clear();
-        self.refresh_home_data();
     }
 
     fn sync_top_view_after_pop(&mut self) {
@@ -1131,6 +1188,7 @@ impl<'a> App<'a> {
             if !matches!(
                 parsed.command,
                 CommandKind::Kill
+                    | CommandKind::List
                     | CommandKind::Rename
                     | CommandKind::Split
                     | CommandKind::Layout
@@ -1484,7 +1542,7 @@ impl<'a> App<'a> {
             }
             if key.code == KeyCode::Char('?') && (key.modifiers - KeyModifiers::SHIFT).is_empty() {
                 self.status.clear();
-                self.views.push(View::Help);
+                self.open_help();
                 return;
             }
         }
@@ -1668,8 +1726,10 @@ impl<'a> App<'a> {
                     self.palette_selected = 0;
                     self.mention_selected = 0;
                     self.status.clear();
-                    self.sync_home_matrix();
-                    self.refresh_home_preview();
+                    if !self.drawer_active() {
+                        self.sync_home_matrix();
+                        self.refresh_home_preview();
+                    }
                 }
             }
         }
@@ -2452,6 +2512,7 @@ impl<'a> App<'a> {
         extra_arg: Option<String>,
     ) {
         match cmd {
+            CommandKind::List => self.views.push(View::Actions(resource, 0)),
             CommandKind::Kill => self.kill_confirm(resource),
             CommandKind::Resume => self.enter(resource.target()),
             CommandKind::Split => self.open_split_studio(Some(resource)),
@@ -2588,7 +2649,7 @@ impl<'a> App<'a> {
             Some(Resource::Window(window)) => Some(
                 self.home_windows
                     .iter()
-                    .find(|w| w.id == window.id)
+                    .find(|w| w.id == window.id && w.session_id == window.session_id)
                     .cloned()
                     .unwrap_or_else(|| window.clone()),
             ),
@@ -2635,10 +2696,11 @@ impl<'a> App<'a> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
+        let mut seen_anchor_panes = HashSet::new();
         let anchor_panes: Vec<Pane> = self
             .home_panes
             .iter()
-            .filter(|p| p.window_id == anchor_window.id)
+            .filter(|p| p.window_id == anchor_window.id && seen_anchor_panes.insert(p.id.clone()))
             .cloned()
             .collect();
         let options = self.collect_split_window_options(
@@ -2853,10 +2915,257 @@ impl<'a> App<'a> {
             .cloned()
     }
 
+    fn ensure_split_candidate_preview(&self, studio: &mut SplitStudio) {
+        if let Some(choice) = &studio.pane_choice {
+            if let Some(pane) = choice.panes.get(studio.window_cursor)
+                && self.config.live_preview
+                && !studio.pane_previews.contains_key(&pane.id)
+                && let Ok(lines) = self
+                    .tmux
+                    .capture_pane(&Target::Pane(pane.id.clone()), PREVIEW_CAPTURE_LINES)
+            {
+                studio.pane_previews.insert(pane.id.clone(), lines);
+            }
+        } else if let Some(option) = studio.window_options.get(studio.window_cursor).cloned() {
+            self.ensure_split_preview(studio, &option.window.id);
+        }
+    }
+
+    fn stage_split_candidate(
+        &mut self,
+        studio: &mut SplitStudio,
+        fill: SplitSlotFill,
+        add_adjacent: bool,
+    ) {
+        if add_adjacent && !studio.split_selected(SplitDirection::SideBySide) {
+            self.status = self
+                .theme
+                .tr(
+                    "No room beside this pane. Select an empty slot first.",
+                    "此窗格旁已没有空位，请先选择空格。",
+                )
+                .into();
+            return;
+        }
+        let row = match &fill {
+            SplitSlotFill::Window(wid) => studio
+                .window_options
+                .iter()
+                .position(|option| &option.window.id == wid),
+            SplitSlotFill::NewShell => Some(studio.window_options.len()),
+            SplitSlotFill::Pane(_) => None,
+        };
+        if let Some(row) = row {
+            studio.assign_cursor_row(row);
+        } else {
+            studio.root.set_slot_fill(studio.selected_slot, fill);
+        }
+        studio.preview_scrolls.remove(&studio.selected_slot);
+        studio.sync_cursor_to_selected_slot();
+        self.ensure_selected_split_preview(studio);
+        self.status = self.split_draft_feedback(studio).join(" · ");
+    }
+
+    /// Candidate clicks and Space stage the same draft. Multi-pane sources
+    /// require an explicit pane choice before any tmux layout mutation.
+    fn assign_split_candidate(&mut self, studio: &mut SplitStudio, row: usize) {
+        if let Some(choice) = studio.pane_choice.clone() {
+            let Some(pane) = choice.panes.get(row).cloned() else {
+                return;
+            };
+            let valid = self
+                .tmux
+                .list_panes(Some(&choice.window_id))
+                .map(|panes| panes.iter().any(|live| live.id == pane.id));
+            if !matches!(valid, Ok(true)) {
+                self.status = self
+                    .theme
+                    .tr(
+                        "That pane is unavailable. Cancel and choose the source again.",
+                        "该窗格已不可用，请返回后重新选择来源。",
+                    )
+                    .into();
+                return;
+            }
+            studio.pane_choice = None;
+            studio.selected_slot = choice.slot_id;
+            studio.chosen_panes.retain(|known| known.id != pane.id);
+            studio.chosen_panes.push(pane.clone());
+            self.stage_split_candidate(studio, SplitSlotFill::Pane(pane.id), choice.add_adjacent);
+            return;
+        }
+        if row >= studio.total_window_rows() {
+            return;
+        }
+        let fill = studio.fill_for_row(row);
+        let add_adjacent = studio.root.leaf_count() == 1
+            && !matches!(
+                studio.root.slot_fill(studio.selected_slot),
+                Some(SplitSlotFill::NewShell)
+            )
+            && studio.root.slot_fill(studio.selected_slot) != Some(&fill);
+        if let SplitSlotFill::Window(wid) = &fill {
+            match self.tmux.list_panes(Some(wid)) {
+                Ok(mut panes) => {
+                    panes.sort_by_key(|pane| pane.index);
+                    panes.dedup_by(|a, b| a.id == b.id);
+                    if panes.len() > 1 {
+                        studio.pane_choice = Some(Box::new(split::SplitPaneChoice {
+                            window_id: wid.clone(),
+                            panes: panes
+                                .iter()
+                                .map(|pane| split::SplitPaneInfo {
+                                    id: pane.id.clone(),
+                                    window_id: pane.window_id.clone(),
+                                    index: pane.index,
+                                    title: pane.title.clone(),
+                                    command: pane.current_command.clone(),
+                                    path: pane.current_path.clone(),
+                                })
+                                .collect(),
+                            slot_id: studio.selected_slot,
+                            add_adjacent,
+                        }));
+                        studio.window_cursor = 0;
+                        self.ensure_split_candidate_preview(studio);
+                        self.status = self.theme.tr("Choose the exact source pane. Other panes remain in their window. Enter selects, Esc goes back.", "选择要移动的具体窗格，其余窗格留在原窗口。Enter 选择，Esc 返回。").into();
+                        return;
+                    }
+                    if panes.is_empty() {
+                        self.status = self.theme.tr("That window is unavailable. Refresh the draft before choosing again.", "该窗口已不可用，请刷新草稿后重选。").into();
+                        return;
+                    }
+                }
+                Err(error) => {
+                    self.status = error.to_string();
+                    return;
+                }
+            }
+        }
+        studio.window_cursor = row;
+        self.stage_split_candidate(studio, fill, add_adjacent);
+    }
+
+    fn split_draft_feedback(&self, studio: &SplitStudio) -> Vec<String> {
+        let zh = self.theme.language.is_zh();
+        let ordinal = studio.slot_ordinal(studio.selected_slot).unwrap_or(1);
+        let mut lines = vec![if zh {
+            format!("草稿 · Enter 应用并聚焦 #{ordinal} · Esc 取消")
+        } else {
+            format!("Draft · Enter applies and focuses #{ordinal} · Esc cancels")
+        }];
+        let destination = if studio.is_editing_existing() {
+            studio.anchor_window_id.as_ref()
+        } else {
+            match studio.root.first_leaf().1 {
+                SplitSlotFill::Window(ref wid)
+                    if studio
+                        .window_option(wid)
+                        .is_some_and(|option| option.window.panes == 1) =>
+                {
+                    studio
+                        .window_options
+                        .iter()
+                        .find(|option| &option.window.id == wid)
+                        .map(|option| &option.window.id)
+                }
+                _ => None,
+            }
+        };
+        let mut leaves = studio.root.leaves();
+        leaves.sort_by_key(|(slot, _)| usize::from(*slot != studio.selected_slot));
+        for (slot, fill) in leaves {
+            let (wid, pane_label) = match fill {
+                SplitSlotFill::Window(wid) => (wid, None),
+                SplitSlotFill::Pane(pid) => {
+                    let Some(info) = studio.pane_info(&pid) else {
+                        continue;
+                    };
+                    (
+                        info.window_id.clone(),
+                        Some(format!("{} .{}", pid, info.index)),
+                    )
+                }
+                SplitSlotFill::NewShell => continue,
+            };
+            if destination == Some(&wid) {
+                continue;
+            }
+            let Some(option) = studio.window_option(&wid) else {
+                continue;
+            };
+            let source = format!(
+                "{}:{} {}",
+                option.window.session_name, option.window.index, option.window.name
+            );
+            let slot = studio.slot_ordinal(slot).unwrap_or(slot);
+            let all_leaving = studio
+                .root
+                .leaves()
+                .iter()
+                .filter(|(_, fill)| match fill {
+                    SplitSlotFill::Window(id) => id == &wid,
+                    SplitSlotFill::Pane(pid) => studio
+                        .pane_info(pid)
+                        .is_some_and(|info| info.window_id == wid),
+                    _ => false,
+                })
+                .count()
+                >= option.window.panes;
+            let effect = if all_leaving {
+                self.theme.tr("source window closes", "原窗口将关闭")
+            } else {
+                self.theme.tr("other source panes stay", "其余来源窗格保留")
+            };
+            lines.push(if zh {
+                format!(
+                    "{effect} · 移动 {source}{} → #{slot}",
+                    pane_label
+                        .as_ref()
+                        .map(|label| format!(" {label}"))
+                        .unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "{effect} · Move {source}{} to #{slot}",
+                    pane_label
+                        .as_ref()
+                        .map(|label| format!(" {label}"))
+                        .unwrap_or_default()
+                )
+            });
+        }
+        if lines.len() == 1 {
+            lines.push(
+                self.theme
+                    .tr(
+                        "Click a window to place it alongside. h/v adds an empty pane.",
+                        "点击窗口即可并排放置，h/v 添加空白窗格。",
+                    )
+                    .into(),
+            );
+        }
+        lines
+    }
+
     fn split_studio_key(&mut self, mut studio: SplitStudio, key: KeyEvent) {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if studio.pane_choice.is_some() && !ctrl && !alt {
+            match key.code {
+                KeyCode::Up => studio.move_window_cursor(true),
+                KeyCode::Down => studio.move_window_cursor(false),
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    let row = studio.window_cursor;
+                    self.assign_split_candidate(&mut studio, row);
+                }
+                _ => {}
+            }
+            self.ensure_split_candidate_preview(&mut studio);
+            self.views.push(View::Split(studio));
+            return;
+        }
         match key.code {
             KeyCode::Tab => {
                 studio.cycle_slot(true);
@@ -2983,9 +3292,7 @@ impl<'a> App<'a> {
             }
             KeyCode::Char(' ') if !ctrl && !alt => {
                 let row = studio.window_cursor;
-                if studio.assign_cursor_row(row) {
-                    self.ensure_selected_split_preview(&mut studio);
-                }
+                self.assign_split_candidate(&mut studio, row);
             }
             KeyCode::Enter => {
                 self.apply_split_studio_and_enter(studio);
@@ -2993,6 +3300,7 @@ impl<'a> App<'a> {
             }
             _ => {}
         }
+        self.ensure_split_candidate_preview(&mut studio);
         self.views.push(View::Split(studio));
     }
 
@@ -3021,6 +3329,16 @@ impl<'a> App<'a> {
     }
 
     fn run_split_toolbar_action(&mut self, studio: &mut SplitStudio, action: SplitToolbarAction) {
+        if studio.pane_choice.is_some() {
+            self.status = self
+                .theme
+                .tr(
+                    "Choose a source pane, or Esc to return to the draft.",
+                    "请选择来源窗格，或按 Esc 返回草稿。",
+                )
+                .into();
+            return;
+        }
         match action {
             SplitToolbarAction::SplitHorizontal => {
                 if studio.split_selected(SplitDirection::SideBySide) {
@@ -3183,7 +3501,98 @@ impl<'a> App<'a> {
         }
     }
 
-    fn apply_split_studio_and_enter(&mut self, studio: SplitStudio) {
+    fn stop_split_apply(
+        &mut self,
+        studio: SplitStudio,
+        error: crate::tmux::TmuxError,
+        before: &[Pane],
+    ) {
+        let live = self.tmux.list_panes(None);
+        let signature = |panes: &[Pane]| {
+            let mut rows: Vec<_> = panes
+                .iter()
+                .map(|pane| {
+                    (
+                        pane.id.clone(),
+                        pane.window_id.clone(),
+                        pane.left,
+                        pane.top,
+                        pane.width,
+                        pane.height,
+                        pane.synchronized,
+                    )
+                })
+                .collect();
+            rows.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+            rows.dedup();
+            rows
+        };
+        let changed = live
+            .as_ref()
+            .map(|panes| signature(panes) != signature(before));
+        if matches!(changed, Ok(false)) {
+            self.recover_split_studio(studio);
+            self.status = format!(
+                "{} {error}",
+                self.theme.tr(
+                    "Split stopped before the layout changed.",
+                    "分屏已停止，布局未发生变化。",
+                )
+            );
+            return;
+        }
+        // Rebuild from tmux instead of replaying a partially applied draft.
+        // Existing processes remain running, including panes already moved out.
+        let preferred =
+            studio
+                .anchor_window_id
+                .clone()
+                .or_else(|| match studio.root.first_leaf().1 {
+                    SplitSlotFill::Window(wid) => Some(wid),
+                    SplitSlotFill::Pane(pid) => live.as_ref().ok().and_then(|panes| {
+                        panes
+                            .iter()
+                            .find(|pane| pane.id == pid)
+                            .map(|pane| pane.window_id.clone())
+                    }),
+                    SplitSlotFill::NewShell => None,
+                });
+        self.refresh_home_data();
+        let resource = preferred
+            .and_then(|wid| {
+                self.home_windows
+                    .iter()
+                    .find(|window| {
+                        window.id == wid && window.session_id == studio.anchor_session_id
+                    })
+                    .or_else(|| self.home_windows.iter().find(|window| window.id == wid))
+                    .cloned()
+            })
+            .map(Resource::Window);
+        self.open_split_studio(resource);
+        self.status = format!(
+            "{} {error}",
+            if changed.is_ok() {
+                self.theme.tr(
+                "Split stopped after partial changes. The canvas now shows tmux's current layout; review it before applying again.",
+                "分屏在部分改动后停止。画布已载入 tmux 当前布局，请检查后再应用。",
+            )
+            } else {
+                self.theme.tr(
+                "Split stopped. Could not verify the final layout; inspect tmux before applying again.",
+                "分屏已停止，无法核实最终布局，请检查 tmux 后再应用。",
+            )
+            }
+        );
+    }
+
+    fn apply_split_studio_and_enter(&mut self, mut studio: SplitStudio) {
+        if studio.pane_choice.is_some() {
+            let row = studio.window_cursor;
+            self.assign_split_candidate(&mut studio, row);
+            self.views.push(View::Split(studio));
+            return;
+        }
         let windows = match self.tmux.list_windows(None) {
             Ok(w) => w,
             Err(error) => {
@@ -3202,9 +3611,22 @@ impl<'a> App<'a> {
         };
 
         let mut window_map: HashMap<WindowId, Window> =
-            windows.into_iter().map(|w| (w.id.clone(), w)).collect();
+            windows.iter().map(|w| (w.id.clone(), w.clone())).collect();
+        // Keep the session link shown by the selected studio candidate. A
+        // shared window's last list row may belong to a different session.
+        for option in studio.window_options.iter().rev() {
+            if let Some(window) = windows.iter().find(|window| {
+                window.id == option.window.id && window.session_id == option.window.session_id
+            }) {
+                window_map.insert(window.id.clone(), window.clone());
+            }
+        }
         let mut rep_panes: HashMap<WindowId, (PaneId, usize, Option<String>)> = HashMap::new();
+        let mut seen_panes = HashSet::new();
         for pane in &panes {
+            if !seen_panes.insert(pane.id.clone()) {
+                continue;
+            }
             let entry = rep_panes.entry(pane.window_id.clone()).or_insert_with(|| {
                 (
                     pane.id.clone(),
@@ -3226,6 +3648,10 @@ impl<'a> App<'a> {
                 fill,
                 SplitSlotFill::Window(ref wid)
                     if !window_map.contains_key(wid) || !rep_panes.contains_key(wid)
+                        || studio.window_option(wid).is_some_and(|option| {
+                            !windows.iter().any(|window| window.id == *wid
+                                && window.session_id == option.window.session_id)
+                        })
             )
         });
         if missing_staged_window {
@@ -3240,15 +3666,95 @@ impl<'a> App<'a> {
             return;
         }
 
+        // A window may be linked into several sessions, so pane IDs rather than
+        // list row counts are the identity of the processes being arranged.
+        let mut staged_panes = HashSet::new();
+        for (_, fill) in studio.root.leaves() {
+            let pane_id = match fill {
+                SplitSlotFill::Window(wid) => rep_panes.get(&wid).map(|p| &p.0),
+                SplitSlotFill::Pane(ref pid) => Some(pid),
+                SplitSlotFill::NewShell => None,
+            };
+            if let Some(pane_id) = pane_id {
+                let live = panes.iter().any(|pane| &pane.id == pane_id);
+                if !live || !staged_panes.insert(pane_id.clone()) {
+                    self.status = self.theme.tr(
+                        "A selected pane disappeared or is assigned twice. Review the refreshed layout.",
+                        "所选窗格已消失或被重复分配，请检查刷新后的布局。",
+                    ).into();
+                    self.recover_split_studio(studio);
+                    return;
+                }
+            }
+        }
+        if studio.is_editing_existing()
+            && !studio.anchor_window_id.as_ref().is_some_and(|wid| {
+                windows.iter().any(|window| {
+                    &window.id == wid && window.session_id == studio.anchor_session_id
+                }) && rep_panes.contains_key(wid)
+            })
+        {
+            self.status = self
+                .theme
+                .tr(
+                    "The window being edited no longer exists. Review the refreshed layout.",
+                    "正在编辑的窗口已不存在，请检查刷新后的布局。",
+                )
+                .into();
+            self.recover_split_studio(studio);
+            return;
+        }
+
+        if let Some((slot, wid)) = studio.root.leaves().into_iter().find_map(|(slot, fill)| {
+            if let SplitSlotFill::Window(wid) = fill
+                && rep_panes.get(&wid).is_some_and(|(_, count, _)| *count > 1)
+            {
+                Some((slot, wid))
+            } else {
+                None
+            }
+        }) {
+            studio.selected_slot = slot;
+            if let Some(row) = studio
+                .window_options
+                .iter()
+                .position(|option| option.window.id == wid)
+            {
+                self.assign_split_candidate(&mut studio, row);
+                self.views.push(View::Split(studio));
+                return;
+            }
+        }
+
         let anchor_cwd = (!studio.anchor_cwd.as_os_str().is_empty() && studio.anchor_cwd.is_dir())
             .then_some(studio.anchor_cwd.as_path());
 
         if let SplitNode::Leaf { fill, .. } = &studio.root {
+            let sync_window = match fill {
+                SplitSlotFill::Window(wid) => Some(wid),
+                SplitSlotFill::Pane(pid) => panes
+                    .iter()
+                    .find(|pane| &pane.id == pid)
+                    .map(|pane| &pane.window_id),
+                SplitSlotFill::NewShell => None,
+            };
+            if (studio.sync_panes || studio.sync_panes != studio.initial_sync_panes)
+                && let Some(window_id) = sync_window
+                && let Err(error) = self
+                    .tmux
+                    .set_synchronize_panes(window_id, studio.sync_panes)
+            {
+                self.stop_split_apply(studio, error, &panes);
+                return;
+            }
             match fill {
                 SplitSlotFill::Window(window_id) => {
                     if let Some(win) = window_map.get(window_id) {
-                        if let Some((pane_id, _, _)) = rep_panes.get(window_id) {
-                            let _ = self.tmux.select(&Target::Pane(pane_id.clone()));
+                        if let Some((pane_id, _, _)) = rep_panes.get(window_id)
+                            && let Err(error) = self.tmux.select(&Target::Pane(pane_id.clone()))
+                        {
+                            self.stop_split_apply(studio, error, &panes);
+                            return;
                         }
                         self.enter(Target::Window(win.session_id.clone(), win.id.clone()));
                         return;
@@ -3264,7 +3770,10 @@ impl<'a> App<'a> {
                     return;
                 }
                 SplitSlotFill::Pane(pane_id) => {
-                    let _ = self.tmux.select(&Target::Pane(pane_id.clone()));
+                    if let Err(error) = self.tmux.select(&Target::Pane(pane_id.clone())) {
+                        self.stop_split_apply(studio, error, &panes);
+                        return;
+                    }
                     self.enter(Target::Pane(pane_id.clone()));
                     return;
                 }
@@ -3274,10 +3783,28 @@ impl<'a> App<'a> {
                         .new_window(&studio.anchor_session_id, None, anchor_cwd)
                     {
                         Ok(created) => {
-                            if let Ok(created_panes) = self.tmux.list_panes(Some(&created.id))
-                                && let Some(first_pane) = created_panes.first()
+                            if (studio.sync_panes || studio.sync_panes != studio.initial_sync_panes)
+                                && let Err(error) = self
+                                    .tmux
+                                    .set_synchronize_panes(&created.id, studio.sync_panes)
                             {
-                                let _ = self.tmux.select(&Target::Pane(first_pane.id.clone()));
+                                self.stop_split_apply(studio, error, &panes);
+                                return;
+                            }
+                            let result =
+                                self.tmux
+                                    .list_panes(Some(&created.id))
+                                    .and_then(|created_panes| {
+                                        let first = created_panes.first().ok_or_else(|| {
+                                            crate::tmux::TmuxError::Parse(
+                                                "Created window has no active pane.".into(),
+                                            )
+                                        })?;
+                                        self.tmux.select(&Target::Pane(first.id.clone()))
+                                    });
+                            if let Err(error) = result {
+                                self.stop_split_apply(studio, error, &panes);
+                                return;
                             }
                             self.enter(Target::Window(studio.anchor_session_id, created.id));
                         }
@@ -3297,9 +3824,10 @@ impl<'a> App<'a> {
             && let Some(anchor_wid) = studio.anchor_window_id.clone()
             && let Some(anchor_win) = window_map.get(&anchor_wid).cloned()
         {
+            let mut anchor_seen = HashSet::new();
             let existing_in_anchor: Vec<PaneId> = panes
                 .iter()
-                .filter(|p| p.window_id == anchor_wid)
+                .filter(|p| p.window_id == anchor_wid && anchor_seen.insert(p.id.clone()))
                 .map(|p| p.id.clone())
                 .collect();
             let desired_anchor = match &first_fill {
@@ -3311,8 +3839,7 @@ impl<'a> App<'a> {
                     if pid != &keeper
                         && let Err(error) = self.tmux.break_pane(pid, None)
                     {
-                        self.status = error.to_string();
-                        self.recover_split_studio(studio);
+                        self.stop_split_apply(studio, error, &panes);
                         return;
                     }
                 }
@@ -3328,8 +3855,7 @@ impl<'a> App<'a> {
                                 &temp_pane,
                                 SplitDirection::SideBySide,
                             ) {
-                                self.status = error.to_string();
-                                self.recover_split_studio(studio);
+                                self.stop_split_apply(studio, error, &panes);
                                 return;
                             }
                             src_pane.clone()
@@ -3337,8 +3863,7 @@ impl<'a> App<'a> {
                             match self.tmux.split_pane(&temp_pane, SplitDirection::SideBySide) {
                                 Ok(p) => p.id,
                                 Err(error) => {
-                                    self.status = error.to_string();
-                                    self.recover_split_studio(studio);
+                                    self.stop_split_apply(studio, error, &panes);
                                     return;
                                 }
                             }
@@ -3351,8 +3876,7 @@ impl<'a> App<'a> {
                                 &temp_pane,
                                 SplitDirection::SideBySide,
                             ) {
-                                self.status = error.to_string();
-                                self.recover_split_studio(studio);
+                                self.stop_split_apply(studio, error, &panes);
                                 return;
                             }
                             src_pane.clone()
@@ -3364,8 +3888,7 @@ impl<'a> App<'a> {
                         match self.tmux.split_pane(&temp_pane, SplitDirection::SideBySide) {
                             Ok(p) => p.id,
                             Err(error) => {
-                                self.status = error.to_string();
-                                self.recover_split_studio(studio);
+                                self.stop_split_apply(studio, error, &panes);
                                 return;
                             }
                         }
@@ -3375,8 +3898,7 @@ impl<'a> App<'a> {
                     if pid != &inserted
                         && let Err(error) = self.tmux.break_pane(pid, None)
                     {
-                        self.status = error.to_string();
-                        self.recover_split_studio(studio);
+                        self.stop_split_apply(studio, error, &panes);
                         return;
                     }
                 }
@@ -3411,22 +3933,23 @@ impl<'a> App<'a> {
             let created = match self.tmux.new_window(&target_sess, None, anchor_cwd) {
                 Ok(w) => w,
                 Err(error) => {
-                    self.status = error.to_string();
-                    self.recover_split_studio(studio);
+                    self.stop_split_apply(studio, error, &panes);
                     return;
                 }
             };
             let created_panes = match self.tmux.list_panes(Some(&created.id)) {
                 Ok(p) => p,
                 Err(error) => {
-                    self.status = error.to_string();
-                    self.recover_split_studio(studio);
+                    self.stop_split_apply(studio, error, &panes);
                     return;
                 }
             };
             let Some(fresh_pane) = created_panes.first() else {
-                self.status = "Created window has no active pane.".into();
-                self.recover_split_studio(studio);
+                self.stop_split_apply(
+                    studio,
+                    crate::tmux::TmuxError::Parse("Created window has no active pane.".into()),
+                    &panes,
+                );
                 return;
             };
             let anchor_pane = if let SplitSlotFill::Window(win_id) = &first_fill
@@ -3436,13 +3959,11 @@ impl<'a> App<'a> {
                     self.tmux
                         .join_pane(src_pane, &fresh_pane.id, SplitDirection::SideBySide)
                 {
-                    self.status = error.to_string();
-                    self.recover_split_studio(studio);
+                    self.stop_split_apply(studio, error, &panes);
                     return;
                 }
                 if let Err(error) = self.tmux.kill_pane(&fresh_pane.id) {
-                    self.status = error.to_string();
-                    self.recover_split_studio(studio);
+                    self.stop_split_apply(studio, error, &panes);
                     return;
                 }
                 src_pane.clone()
@@ -3451,13 +3972,11 @@ impl<'a> App<'a> {
                     self.tmux
                         .join_pane(src_pane, &fresh_pane.id, SplitDirection::SideBySide)
                 {
-                    self.status = error.to_string();
-                    self.recover_split_studio(studio);
+                    self.stop_split_apply(studio, error, &panes);
                     return;
                 }
                 if let Err(error) = self.tmux.kill_pane(&fresh_pane.id) {
-                    self.status = error.to_string();
-                    self.recover_split_studio(studio);
+                    self.stop_split_apply(studio, error, &panes);
                     return;
                 }
                 src_pane.clone()
@@ -3475,25 +3994,37 @@ impl<'a> App<'a> {
             &rep_panes,
             &mut slot_panes,
         ) {
-            self.status = error.to_string();
-            self.recover_split_studio(studio);
+            self.stop_split_apply(studio, error, &panes);
             return;
         }
-        self.apply_split_ratios(&studio.root, &slot_panes);
-        if studio.sync_panes || studio.sync_panes != studio.initial_sync_panes {
-            let _ = self
+        if let Err(error) = self.apply_split_ratios(&studio.root, &slot_panes) {
+            self.stop_split_apply(studio, error, &panes);
+            return;
+        }
+        if (studio.sync_panes || studio.sync_panes != studio.initial_sync_panes)
+            && let Err(error) = self
                 .tmux
-                .set_synchronize_panes(&target_window_id, studio.sync_panes);
+                .set_synchronize_panes(&target_window_id, studio.sync_panes)
+        {
+            self.stop_split_apply(studio, error, &panes);
+            return;
         }
 
-        if let Some(selected_pane_id) = slot_panes.get(&studio.selected_slot) {
-            let _ = self.tmux.select(&Target::Pane(selected_pane_id.clone()));
+        if let Some(selected_pane_id) = slot_panes.get(&studio.selected_slot)
+            && let Err(error) = self.tmux.select(&Target::Pane(selected_pane_id.clone()))
+        {
+            self.stop_split_apply(studio, error, &panes);
+            return;
         }
         self.refresh_home_data();
         self.enter(Target::Window(target_session_id, target_window_id));
     }
 
-    fn apply_split_ratios(&self, node: &SplitNode, slot_panes: &HashMap<SlotId, PaneId>) {
+    fn apply_split_ratios(
+        &self,
+        node: &SplitNode,
+        slot_panes: &HashMap<SlotId, PaneId>,
+    ) -> TmuxResult<()> {
         if let SplitNode::Split {
             direction,
             ratio,
@@ -3509,12 +4040,13 @@ impl<'a> App<'a> {
                         SplitDirection::SideBySide => (Some(pct), None),
                         SplitDirection::Stacked => (None, Some(pct)),
                     };
-                    let _ = self.tmux.resize_pane_percent(pane_id, w, h);
+                    self.tmux.resize_pane_percent(pane_id, w, h)?;
                 }
             }
-            self.apply_split_ratios(first, slot_panes);
-            self.apply_split_ratios(second, slot_panes);
+            self.apply_split_ratios(first, slot_panes)?;
+            self.apply_split_ratios(second, slot_panes)?;
         }
+        Ok(())
     }
 
     fn materialize_split_subtree(
@@ -3862,7 +4394,7 @@ impl<'a> App<'a> {
             return;
         }
         if !trimmed.contains(char::is_whitespace)
-            && let Ok(parsed) = commands::parse(&format!("/{trimmed}"))
+            && let Ok(parsed) = commands::parse_bare(&format!("/{trimmed}"))
         {
             let non_matrix = matches!(
                 parsed.command,
@@ -3908,6 +4440,7 @@ impl<'a> App<'a> {
     }
 
     fn activate_matrix_selection(&mut self) {
+        self.drawer.clear_step();
         enum SelectedMatrixTarget {
             Session(Session),
             Window(Session, Window),
@@ -4088,7 +4621,7 @@ impl<'a> App<'a> {
         }
 
         if !trimmed.is_empty() {
-            if let Ok(command) = commands::parse(&format!("/{trimmed}")) {
+            if let Ok(command) = commands::parse_bare(&format!("/{trimmed}")) {
                 self.run_parsed_command(Ok(command));
                 return;
             }
@@ -4264,7 +4797,7 @@ impl<'a> App<'a> {
                 self.config_note = None;
                 self.views.push(View::Config { selected: 0 });
             }
-            C::Help => self.views.push(View::Help),
+            C::Help => self.open_help(),
             C::Update => {
                 self.status = self
                     .theme
@@ -4317,25 +4850,8 @@ impl<'a> App<'a> {
                     match sub.as_str() {
                         "save" => {
                             if let Some(name) = parsed.args.get(1) {
-                                match self.save_snapshot_by_name(name, None) {
-                                    Ok(snap) => {
-                                        self.status = if self.theme.language.is_zh() {
-                                            format!(
-                                                "✦ 已保存工作区快照 '{}'（{} 会话 / {} 窗口）",
-                                                snap.name,
-                                                snap.session_count(),
-                                                snap.window_count()
-                                            )
-                                        } else {
-                                            format!(
-                                                "✦ Saved snapshot '{}' ({} session(s), {} window(s))",
-                                                snap.name,
-                                                snap.session_count(),
-                                                snap.window_count()
-                                            )
-                                        };
-                                    }
-                                    Err(err) => self.status = err,
+                                if let Err(err) = self.save_snapshot_by_name(name, None, None) {
+                                    self.status = err;
                                 }
                             } else {
                                 self.views.push(View::Form(Form {
@@ -4405,56 +4921,78 @@ impl<'a> App<'a> {
     }
 
     fn refresh_home_data(&mut self) {
-        let Some(sessions) = self.recent_sessions().ok() else {
-            self.home_sessions.clear();
-            self.home_windows.clear();
-            self.home_panes.clear();
-            self.client_count = None;
-            self.telemetry = CachedTelemetry::default();
-            self.radar_selected = 0;
-            self.sync_home_matrix();
-            self.cached_preview = None;
-            return;
-        };
-        if sessions.is_empty() {
-            self.home_sessions = sessions;
-            self.home_windows.clear();
-            self.home_panes.clear();
-            self.client_count = Some(0);
-            self.telemetry = CachedTelemetry {
-                sessions: Some(0),
-                windows: Some(0),
-                attached: Some(0),
-            };
-            self.radar_selected = 0;
-            self.sync_home_matrix();
-            self.cached_preview = None;
-            return;
+        self.sync_workspace(false);
+        if self.views.top().is_none() {
+            self.refresh_home_preview();
         }
-        let (windows, window_count) = match self.tmux.list_windows(None).ok() {
-            Some(list) => {
-                let count = list.len();
-                (list, count)
+    }
+
+    /// During polling, keep the last complete set of rows on transient errors.
+    /// An empty list of sessions, including a stopped server, is a valid update.
+    fn sync_workspace(&mut self, background: bool) -> bool {
+        self.desktop.last_workspace_poll = std::time::Instant::now();
+        let sessions = match self.recent_sessions() {
+            Ok(sessions) => sessions,
+            Err(_) if background => return false,
+            Err(_) => {
+                self.home_sessions.clear();
+                self.home_windows.clear();
+                self.home_panes.clear();
+                self.client_count = None;
+                self.telemetry = CachedTelemetry::default();
+                self.radar_selected = 0;
+                self.sync_home_matrix();
+                self.clear_preview();
+                return true;
             }
-            None => (Vec::new(), sessions.iter().map(|s| s.windows).sum()),
         };
-        let panes = self.tmux.list_panes(None).ok().unwrap_or_default();
-        self.client_count = self.tmux.list_clients().ok().map(|c| c.len());
+        let (windows, panes, client_count, window_count) = if sessions.is_empty() {
+            (Vec::new(), Vec::new(), Some(0), 0)
+        } else {
+            let (windows, count) = match self.tmux.list_windows(None) {
+                Ok(list) => {
+                    let count = list.len();
+                    (list, count)
+                }
+                Err(_) if background => return false,
+                Err(_) => (Vec::new(), sessions.iter().map(|s| s.windows).sum()),
+            };
+            let panes = match self.tmux.list_panes(None) {
+                Ok(panes) => panes,
+                Err(_) if background => return false,
+                Err(_) => Vec::new(),
+            };
+            let clients = self.tmux.list_clients().ok().map(|c| c.len());
+            (windows, panes, clients, count)
+        };
+        if background
+            && self.home_sessions == sessions
+            && self.home_windows == windows
+            && self.home_panes == panes
+            && self.client_count == client_count
+        {
+            return false;
+        }
+        // Selection follows the session, even if another client changes MRU order.
+        self.radar_selected = self
+            .home_sessions
+            .get(self.radar_selected)
+            .and_then(|old| sessions.iter().position(|s| s.id == old.id))
+            .unwrap_or_else(|| self.radar_selected.min(sessions.len().saturating_sub(1)));
         self.telemetry = CachedTelemetry {
             sessions: Some(sessions.len()),
             windows: Some(window_count),
             attached: Some(sessions.iter().filter(|s| s.is_attached()).count()),
         };
+        self.client_count = client_count;
         self.home_sessions = sessions;
         self.home_windows = windows;
         self.home_panes = panes;
-        self.radar_selected = self
-            .radar_selected
-            .min(self.home_sessions.len().saturating_sub(1));
         self.sync_home_matrix();
-        if self.views.top().is_none() {
-            self.refresh_home_preview();
+        if self.home_sessions.is_empty() {
+            self.clear_preview();
         }
+        true
     }
 
     fn clear_preview(&mut self) {
@@ -4658,7 +5196,7 @@ impl<'a> App<'a> {
         let mut window_panes: Vec<Pane> = self
             .home_panes
             .iter()
-            .filter(|p| p.window_id == window.id)
+            .filter(|p| p.window_id == window.id && p.session_id == session.id)
             .cloned()
             .collect();
         window_panes.sort_by_key(|p| p.index);
@@ -4875,6 +5413,19 @@ impl<'a> App<'a> {
                     self.refresh_home_preview();
                 }
             }
+            Some(View::Help) => {
+                self.help_scroll.offset = if up {
+                    self.help_scroll
+                        .offset
+                        .saturating_sub(PREVIEW_WHEEL_STEP as u16)
+                } else {
+                    self.help_scroll
+                        .offset
+                        .saturating_add(PREVIEW_WHEEL_STEP as u16)
+                        .min(self.help_scroll.max_offset)
+                };
+                self.views.push(View::Help);
+            }
             Some(View::Picker(mut picker)) => {
                 if !self.scroll_preview_wheel(column, row, up) {
                     let count = picker.rows(&mut self.matcher).len();
@@ -4892,9 +5443,7 @@ impl<'a> App<'a> {
                 self.views.push(View::TargetPick(state));
             }
             Some(View::Actions(resource, mut selected)) => {
-                let count = resource
-                    .actions_for(&self.piping_panes, self.theme.language)
-                    .len();
+                let count = self.resource_actions(&resource).len();
                 selected = wrap_step(selected, count, delta);
                 self.views.push(View::Actions(resource, selected));
             }
@@ -4905,8 +5454,8 @@ impl<'a> App<'a> {
             }
             Some(View::Expose(mut state)) => {
                 let count = state.tiles.len();
-                state.selected = wrap_step(state.selected, count, delta);
-                state.sync_page_to_selected();
+                let next = wrap_step(state.selected, count, delta);
+                state.select_tile(next, self.tmux);
                 self.views.push(View::Expose(state));
             }
             Some(View::Clients(mut state)) => {
@@ -4937,11 +5486,10 @@ impl<'a> App<'a> {
                     .preview_rect
                     .is_some_and(|rect| rect.contains((column, row).into()))
                 {
-                    let max = state.tree_preview.len().saturating_sub(1);
                     state.preview_scroll = if up {
                         state.preview_scroll.saturating_sub(PREVIEW_WHEEL_STEP)
                     } else {
-                        (state.preview_scroll + PREVIEW_WHEEL_STEP).min(max)
+                        state.preview_scroll.saturating_add(PREVIEW_WHEEL_STEP)
                     };
                 } else {
                     let count = state.snapshots.len();
@@ -4962,6 +5510,7 @@ impl<'a> App<'a> {
                     studio.move_window_cursor(up);
                     self.ensure_selected_split_preview(&mut studio);
                 }
+                self.ensure_split_candidate_preview(&mut studio);
                 self.views.push(View::Split(studio));
             }
             Some(View::ThemePicker {
@@ -5017,7 +5566,7 @@ impl<'a> App<'a> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let no_ctrl_alt = !ctrl && !alt;
-        let actions = resource.actions_for(&self.piping_panes, self.theme.language);
+        let actions = self.resource_actions(&resource);
         match key.code {
             KeyCode::Up => selected = wrap_step(selected, actions.len(), -1),
             KeyCode::Char('p') if ctrl && !alt => selected = wrap_step(selected, actions.len(), -1),
@@ -5049,7 +5598,138 @@ impl<'a> App<'a> {
         }));
     }
 
+    fn resource_actions(&self, resource: &Resource) -> Vec<(String, ResourceAction)> {
+        let mut actions = resource.actions_for(&self.piping_panes, self.theme.language);
+        if let Resource::Window(window) = resource
+            && self
+                .home_windows
+                .iter()
+                .filter(|w| w.id == window.id)
+                .count()
+                > 1
+            && let Some(pos) = actions
+                .iter()
+                .position(|(_, action)| *action == ResourceAction::Close)
+        {
+            actions[pos].0 = self
+                .theme
+                .tr(
+                    "Terminate shared window in all sessions",
+                    "终止所有会话中的共享窗口",
+                )
+                .into();
+            actions.insert(
+                pos,
+                (
+                    self.theme
+                        .tr(
+                            "Remove only this session's link",
+                            "仅移除当前会话的窗口链接",
+                        )
+                        .into(),
+                    ResourceAction::UnlinkWindow,
+                ),
+            );
+        }
+        actions
+    }
+
+    fn window_close_confirm(&mut self, window: Window, unlink: bool) {
+        let windows = match self.tmux.list_windows(None) {
+            Ok(windows) => windows,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+        };
+        if !windows
+            .iter()
+            .any(|w| w.id == window.id && w.session_id == window.session_id)
+        {
+            self.status = self
+                .theme
+                .tr(
+                    "The selected window link no longer exists. The list has been refreshed.",
+                    "所选窗口链接已不存在，列表已刷新。",
+                )
+                .into();
+            self.refresh_parent();
+            return;
+        }
+        let linked: Vec<&Window> = windows.iter().filter(|w| w.id == window.id).collect();
+        if unlink && linked.len() < 2 {
+            self.status = self
+                .theme
+                .tr(
+                    "This is the last window link. Use Close window to terminate its processes.",
+                    "这是最后一个窗口链接，请使用关闭窗口来终止其中的进程。",
+                )
+                .into();
+            self.refresh_parent();
+            return;
+        }
+        let mut links: Vec<_> = linked
+            .iter()
+            .map(|w| (w.session_id.clone(), w.index))
+            .collect();
+        links.sort();
+        let affected = linked
+            .iter()
+            .map(|w| format!("{}:{}", w.session_name, w.index))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let require_full_yes = unlink
+            || linked.len() > 1
+            || self.context.current_session() == Some(&window.session_id)
+            || self
+                .tmux
+                .list_panes(Some(&window.id))
+                .map(|panes| panes.iter().any(|p| p.busy))
+                .unwrap_or(true);
+        let message = if unlink {
+            if self.theme.language.is_zh() {
+                format!(
+                    "仅从会话 '{}' 移除窗口 '{}' 的链接？窗口内的进程继续运行，其他链接保持连接。当前链接包括 {affected}。输入 yes 后按 Enter 确认，留空取消。",
+                    window.session_name, window.name
+                )
+            } else {
+                format!(
+                    "Remove window '{}' from session '{}' only? Its processes keep running through the remaining links. Current links include {affected}. Type yes and press Enter to confirm. Empty input cancels.",
+                    window.name, window.session_name
+                )
+            }
+        } else {
+            let answer = if require_full_yes { "yes" } else { "y / yes" };
+            if self.theme.language.is_zh() {
+                format!(
+                    "确定永久终止窗口 '{}' 吗？窗口内的所有进程都将终止，所有会话中的链接都会关闭。受影响的链接包括 {affected}。输入 {answer} 后按 Enter 确认，留空取消。",
+                    window.name
+                )
+            } else {
+                format!(
+                    "Permanently terminate window '{}'? All its processes will stop and every session's link will close. Affected links include {affected}. Type {answer} and press Enter to confirm. Empty input cancels.",
+                    window.name
+                )
+            }
+        };
+        self.views.push(View::Confirm(Confirm {
+            target: ConfirmTarget::WindowLinks {
+                window: Box::new(window),
+                links,
+                unlink,
+            },
+            input: TextInput::default(),
+            message,
+            scroll: 0,
+            require_full_yes,
+        }));
+    }
+
     fn kill_confirm(&mut self, resource: Resource) {
+        if let Resource::Window(window) = resource {
+            self.window_close_confirm(window, false);
+            return;
+        }
         let current = self.context.current_session() == Some(resource.session_id());
         let attached = matches!(&resource, Resource::Session(session) if session.attached > 0);
         let busy = match &resource {
@@ -5158,9 +5838,43 @@ impl<'a> App<'a> {
             let result = match &confirm.target {
                 ConfirmTarget::Resource(res) => match res.as_ref() {
                     Resource::Session(session) => self.tmux.kill_session(&session.id),
-                    Resource::Window(window) => self.tmux.kill_window(&window.id),
+                    // Only WindowLinks carries the confirmation's complete link set.
+                    Resource::Window(_) => Err(crate::tmux::TmuxError::WindowNotFound),
                     Resource::Pane(pane) => self.tmux.kill_pane(&pane.id),
                 },
+                ConfirmTarget::WindowLinks {
+                    window,
+                    links,
+                    unlink,
+                } => {
+                    let current_links = self.tmux.list_windows(None).map(|windows| {
+                        let mut links: Vec<_> = windows
+                            .into_iter()
+                            .filter(|w| w.id == window.id)
+                            .map(|w| (w.session_id, w.index))
+                            .collect();
+                        links.sort();
+                        links
+                    });
+                    match current_links {
+                        Ok(current) if current == *links => {
+                            if *unlink {
+                                self.tmux.unlink_window_link(&window.session_id, &window.id)
+                            } else {
+                                self.tmux.kill_window_link(&window.session_id, &window.id)
+                            }
+                        }
+                        Ok(_) => {
+                            self.status = self.theme.tr(
+                                "Window links changed while confirmation was open. Review the updated window and try again.",
+                                "确认期间窗口链接发生变化，请查看更新后的窗口再操作。",
+                            ).into();
+                            self.refresh_parent();
+                            return;
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 ConfirmTarget::KillServer => self.tmux.kill_server(),
             };
             match result {
@@ -5170,7 +5884,14 @@ impl<'a> App<'a> {
                             .theme
                             .tr("✦ tmux server stopped.", "✦ tmux 服务已关闭。")
                             .into(),
-                        ConfirmTarget::Resource(_) => {
+                        ConfirmTarget::WindowLinks { unlink: true, .. } => self
+                            .theme
+                            .tr(
+                                "Window link removed. Processes keep running.",
+                                "已移除窗口链接，进程继续运行。",
+                            )
+                            .into(),
+                        ConfirmTarget::Resource(_) | ConfirmTarget::WindowLinks { .. } => {
                             self.theme.tr("Target killed", "已关闭目标").into()
                         }
                     };
@@ -5295,34 +6016,27 @@ impl<'a> App<'a> {
                 }
             }
             FormAction::SaveSnapshotName { session_filter } => {
-                let filter = session_filter.clone();
-                match self.save_snapshot_by_name(value.trim(), filter.as_ref()) {
-                    Ok(snap) => {
-                        self.status = if self.theme.language.is_zh() {
-                            format!(
-                                "✦ 已保存工作区快照 '{}'（{} 会话 / {} 窗口）",
-                                snap.name,
-                                snap.session_count(),
-                                snap.window_count()
-                            )
-                        } else {
-                            format!(
-                                "✦ Saved snapshot '{}' ({} session(s), {} window(s))",
-                                snap.name,
-                                snap.session_count(),
-                                snap.window_count()
-                            )
-                        };
-                        if let Some(View::Snapshots(mut state)) = self.views.pop() {
-                            self.reload_snapshots_state(&mut state);
-                            state.status_note = Some(self.status.clone());
-                            self.views.push(View::Snapshots(state));
-                        }
-                    }
-                    Err(error) => {
-                        self.status = error;
-                        self.views.push(View::Form(form));
-                    }
+                if let Err(error) =
+                    self.save_snapshot_by_name(value.trim(), session_filter.as_ref(), None)
+                {
+                    self.status = error;
+                    self.views.push(View::Form(form));
+                }
+            }
+            FormAction::ReplaceSnapshot {
+                name,
+                session_filter,
+                revision,
+            } => {
+                if !value.trim().eq_ignore_ascii_case("yes") {
+                    self.status = self
+                        .theme
+                        .tr("Snapshot replacement cancelled.", "已取消覆盖快照。")
+                        .into();
+                } else if let Err(err) =
+                    self.save_snapshot_by_name(name, session_filter.as_ref(), Some(*revision))
+                {
+                    self.status = err;
                 }
             }
         }
@@ -5712,9 +6426,13 @@ impl<'a> App<'a> {
                 .map(|p| p.window_id.clone())
                 .collect();
             let mut hits = Vec::new();
+            let target = self
+                .matrix
+                .preview_window()
+                .map(|(_, w)| format!("{}:{} {}", w.session_name, w.index, w.name));
             let matrix = &mut self.matrix;
             let theme = self.theme;
-            let layout = render_workspace_home(
+            let layout = render_workspace_home_target(
                 frame,
                 area,
                 &self.composer,
@@ -5756,6 +6474,7 @@ impl<'a> App<'a> {
                     home_sash_dragging,
                 },
                 theme,
+                target.as_deref().or(session),
                 |frame, body| {
                     hits = matrix.render_matrix_body_with_dead_windows(
                         frame,
@@ -5768,6 +6487,8 @@ impl<'a> App<'a> {
                 },
             );
             self.matrix_hits = hits;
+            self.drawer.popup = layout.command_popup;
+            self.drawer.field = layout.composer_area;
             self.tab_hits = layout.tab_hits;
             self.quick_action_hits = layout.quick_action_hits;
             self.preview_action_hits = layout.preview_action_hits;
@@ -5776,7 +6497,9 @@ impl<'a> App<'a> {
             self.desktop.menubar_hits = layout.menubar_hits;
             self.desktop.sash_hits = layout.sash_hits;
             self.desktop.preview_layout = layout.preview_layout;
+            self.render_target_step(frame);
             self.render_desktop_overlays_for_frame(frame, full_area);
+            self.render_quick_look(frame);
             return;
         }
         #[allow(clippy::too_many_arguments)]
@@ -5919,7 +6642,7 @@ impl<'a> App<'a> {
                 )
             }
             Some(View::Actions(resource, selected)) => {
-                let actions = resource.actions_for(&self.piping_panes, self.theme.language);
+                let actions = self.resource_actions(resource);
                 let action_labels: Vec<&str> =
                     actions.iter().map(|(label, _)| label.as_str()).collect();
                 let title = match resource {
@@ -5982,6 +6705,14 @@ impl<'a> App<'a> {
                         self.theme
                             .tr("Text to store in tmux buffer", "要存入 tmux 缓冲区的文本"),
                     ),
+                    FormAction::ReplaceSnapshot { name, .. } => {
+                        dynamic_label = format!("{name}.toml");
+                        (
+                            self.theme
+                                .tr("Type yes to replace snapshot", "输入 yes 覆盖已有快照"),
+                            dynamic_label.as_str(),
+                        )
+                    }
                     FormAction::SaveSnapshotName { session_filter } => {
                         let scope = if session_filter.is_some() {
                             self.theme.tr("Session snapshot name", "会话快照名称")
@@ -6082,7 +6813,7 @@ impl<'a> App<'a> {
                     .iter()
                     .map(|opt| {
                         let detail = if opt.window.panes > 1 {
-                            let active_note = self.theme.tr("active pane", "仅迁活跃窗格");
+                            let active_note = self.theme.tr("choose source pane", "选择来源窗格");
                             if opt.command.is_empty() {
                                 format!("{}p · {active_note}", opt.window.panes)
                             } else {
@@ -6116,6 +6847,91 @@ impl<'a> App<'a> {
                     assigned_slot: None,
                     is_new_shell: true,
                 });
+                if let Some(choice) = &studio.pane_choice {
+                    window_rows = choice
+                        .panes
+                        .iter()
+                        .map(|pane| SplitWindowRowView {
+                            primary: format!("{} .{} {}", pane.id, pane.index, pane.title),
+                            detail: format!("{} · {}", pane.command, pane.path),
+                            active_in_session: false,
+                            assigned_slot: studio
+                                .root
+                                .find_slot_with_pane(&pane.id)
+                                .and_then(|slot| studio.slot_ordinal(slot)),
+                            is_new_shell: false,
+                        })
+                        .collect();
+                }
+                let candidate = if let Some(choice) = &studio.pane_choice {
+                    choice
+                        .panes
+                        .get(studio.window_cursor)
+                        .map(|pane| ui::SplitCandidateView {
+                            title: format!("{} .{} {}", pane.id, pane.index, pane.title),
+                            detail: self
+                                .theme
+                                .tr(
+                                    "Move only this pane. Other panes stay.",
+                                    "仅移动此窗格，其余窗格保留。",
+                                )
+                                .into(),
+                            preview_lines: studio
+                                .pane_previews
+                                .get(&pane.id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                        })
+                } else {
+                    studio
+                        .window_options
+                        .get(studio.window_cursor)
+                        .map(|option| ui::SplitCandidateView {
+                            title: format!(
+                                "{}:{} {}",
+                                option.window.session_name, option.window.index, option.window.name
+                            ),
+                            detail: if studio.anchor_window_id.as_ref() == Some(&option.window.id) {
+                                self.theme
+                                    .tr(
+                                        "Current destination. Choose a window to place alongside.",
+                                        "当前目标窗口，选择其他窗口并排放置。",
+                                    )
+                                    .into()
+                            } else if option.window.panes > 1 {
+                                self.theme
+                                    .tr(
+                                        "Choose the source pane before applying.",
+                                        "应用前需选择具体来源窗格。",
+                                    )
+                                    .into()
+                            } else {
+                                self.theme
+                                    .tr(
+                                        "Moves the running pane. Source window closes.",
+                                        "移动运行中的窗格，原窗口将关闭。",
+                                    )
+                                    .into()
+                            },
+                            preview_lines: studio
+                                .previews
+                                .get(&option.window.id)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]),
+                        })
+                };
+                let guide = if studio.pane_choice.is_some() {
+                    vec![
+                        self.theme
+                            .tr(
+                                "Choose a source pane · Enter selects · Esc returns to draft",
+                                "选择来源窗格 · Enter 选择 · Esc 回到草稿",
+                            )
+                            .into(),
+                    ]
+                } else {
+                    self.split_draft_feedback(studio)
+                };
                 let view = SplitStudioView {
                     root,
                     selected_slot: studio.selected_slot,
@@ -6137,6 +6953,9 @@ impl<'a> App<'a> {
                     editing_existing: studio.is_editing_existing(),
                     window_rows: &window_rows,
                     window_cursor: studio.window_cursor,
+                    candidate,
+                    guide: &guide,
+                    choosing_pane: studio.pane_choice.is_some(),
                     hovered_sash: self.desktop.hovered_sash_id(),
                     dragging_sash: self.desktop.dragging_sash_id(),
                     hovered_dock: self.desktop.drag.as_ref().and_then(|d| d.split_dock_slot),
@@ -6253,7 +7072,7 @@ impl<'a> App<'a> {
                     .snapshots
                     .iter()
                     .map(|s| SnapshotRowView {
-                        name: s.name.clone(),
+                        name: s.display_name(),
                         created_label: WorkspaceSnapshot::format_epoch_utc(s.created_epoch),
                         session_count: s.session_count,
                         window_count: s.window_count,
@@ -6269,6 +7088,7 @@ impl<'a> App<'a> {
                     menubar,
                     self.theme,
                     SubviewContent::Snapshots(SnapshotsView {
+                        pending_delete: state.pending_delete.is_some(),
                         snapshots: &rows,
                         selected: state.selected,
                         tree_preview: &state.tree_preview,
@@ -6349,7 +7169,9 @@ impl<'a> App<'a> {
                 emblem,
                 menubar,
                 self.theme,
-                SubviewContent::Help,
+                SubviewContent::HelpScrolled {
+                    scroll: self.help_scroll.offset,
+                },
             ),
             None => ui::WorkspaceSubviewLayout::default(),
         };
@@ -6372,8 +7194,18 @@ impl<'a> App<'a> {
             self.picker_offset = (clamped + 1).saturating_sub(visible_rows);
             self.picker_list_rect = Some(list_area);
         }
+        if matches!(self.views.top(), Some(View::Help))
+            && let Some(scroll) = sub_layout.help_scroll
+        {
+            self.help_scroll = scroll;
+        }
         if let Some(View::Confirm(confirm)) = self.views.0.last_mut() {
             confirm.scroll = sub_layout.confirm_scroll;
+        }
+        if let Some(View::Snapshots(state)) = self.views.0.last_mut()
+            && let Some(scroll) = sub_layout.snapshot_scroll
+        {
+            state.preview_scroll = scroll;
         }
         if let Some(View::DualForm(form)) = self.views.0.last_mut() {
             form.field_hits = sub_layout.dual_form_field_hits;
@@ -6417,6 +7249,8 @@ impl<'a> App<'a> {
             );
         }
         self.render_desktop_overlays_for_frame(frame, full_area);
+        self.render_subview_drawer(frame, area);
+        self.render_quick_look(frame);
     }
 
     pub fn exit(&self) -> Option<&Exit> {

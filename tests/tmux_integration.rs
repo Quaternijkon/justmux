@@ -1962,6 +1962,11 @@ fn desktop_menubar_dirty_hover_double_click_context_menu_middle_click_and_f2_ren
         lang_x + 1,
         lang_y
     )));
+    app.handle_event(mouse_ev(
+        MouseEventKind::Up(MouseButton::Left),
+        lang_x + 1,
+        lang_y,
+    ));
     assert!(app.theme().language.is_zh());
     term.draw(|f| app.render(f)).expect("zh draw");
     let (lang_x2, lang_y2) = find_rendered_text(&term, "[EN/中]")
@@ -1972,12 +1977,22 @@ fn desktop_menubar_dirty_hover_double_click_context_menu_middle_click_and_f2_ren
         lang_x2 + 1,
         lang_y2
     )));
+    app.handle_event(mouse_ev(
+        MouseEventKind::Up(MouseButton::Left),
+        lang_x2 + 1,
+        lang_y2,
+    ));
     assert!(!app.theme().language.is_zh());
     term.draw(|f| app.render(f)).expect("en draw");
 
     let (expose_x, expose_y) = find_rendered_text(&term, "Expose").expect("Expose tab");
     app.handle_event(mouse_ev(
         MouseEventKind::Down(MouseButton::Left),
+        expose_x,
+        expose_y,
+    ));
+    app.handle_event(mouse_ev(
+        MouseEventKind::Up(MouseButton::Left),
         expose_x,
         expose_y,
     ));
@@ -1994,6 +2009,11 @@ fn desktop_menubar_dirty_hover_double_click_context_menu_middle_click_and_f2_ren
         layout_x,
         layout_y,
     ));
+    app.handle_event(mouse_ev(
+        MouseEventKind::Up(MouseButton::Left),
+        layout_x,
+        layout_y,
+    ));
     term.draw(|f| app.render(f)).expect("layout draw");
     assert!(term.backend().to_string().contains("LAYOUT"));
 
@@ -2003,12 +2023,22 @@ fn desktop_menubar_dirty_hover_double_click_context_menu_middle_click_and_f2_ren
         split_x,
         split_y,
     ));
+    app.handle_event(mouse_ev(
+        MouseEventKind::Up(MouseButton::Left),
+        split_x,
+        split_y,
+    ));
     term.draw(|f| app.render(f)).expect("split draw");
     assert!(term.backend().to_string().contains("SPLIT"));
 
     let (studio_x, studio_y) = find_rendered_text(&term, "Studio").expect("Studio tab");
     app.handle_event(mouse_ev(
         MouseEventKind::Down(MouseButton::Left),
+        studio_x,
+        studio_y,
+    ));
+    app.handle_event(mouse_ev(
+        MouseEventKind::Up(MouseButton::Left),
         studio_x,
         studio_y,
     ));
@@ -2363,6 +2393,14 @@ fn desktop_drag_drop_move_swap_edge_dock_sash_scrollbar_and_drag_select_copy_e2e
         hdr_x,
         mid_y,
     ));
+    assert_eq!(
+        server.client.list_panes(Some(&w_a.id)).unwrap().len(),
+        1,
+        "drop is only a draft"
+    );
+    term.draw(|f| app.render(f)).expect("edge layout draft");
+    assert!(term.backend().to_string().contains("Enter"));
+    keys(&mut app, &[KeyCode::Enter]);
     let panes_after_left = server.client.list_panes(Some(&w_a.id)).expect("panes left");
     let pl = panes_after_left
         .iter()
@@ -2377,6 +2415,17 @@ fn desktop_drag_drop_move_swap_edge_dock_sash_scrollbar_and_drag_select_copy_e2e
         "Left edge dock must place dockL to the left of winA: pl={pl:?} pa={pa:?}"
     );
 
+    app = App::new(&server.client, AppOptions::default());
+    term.draw(|f| app.render(f))
+        .expect("home after first apply");
+    let (wa_x, wa_y) =
+        find_rendered_text_from_row(&term, "winA", matrix_y).expect("winA after apply");
+    app.handle_event(mouse_ev(
+        MouseEventKind::Down(MouseButton::Left),
+        wa_x,
+        wa_y,
+    ));
+    app.handle_event(mouse_ev(MouseEventKind::Up(MouseButton::Left), wa_x, wa_y));
     // Drag `dockB` to Preview BOTTOM edge -> places dockB below active pane (`top > pa.top`).
     term.draw(|f| app.render(f)).expect("before dockB");
     let (db_x, db_y) = find_rendered_text_from_row(&term, "dockB", matrix_y).expect("dockB cell");
@@ -2397,6 +2446,12 @@ fn desktop_drag_drop_move_swap_edge_dock_sash_scrollbar_and_drag_select_copy_e2e
         hdr_x + 35,
         bot_y.saturating_sub(1),
     ));
+    assert_eq!(
+        server.client.list_panes(Some(&w_a.id)).unwrap().len(),
+        2,
+        "second drop remains a draft"
+    );
+    keys(&mut app, &[KeyCode::Enter]);
     let panes_after_bottom = server
         .client
         .list_panes(Some(&w_a.id))
@@ -3009,6 +3064,7 @@ fn single_click_matrix_create_cells_and_dual_form_mouse_completion() {
         nw_x,
         nw_y,
     ));
+    app.handle_event(mouse_ev(MouseEventKind::Up(MouseButton::Left), nw_x, nw_y));
     term.draw(|f| app.render(f))
         .expect("dualform new window draw");
     assert!(term.backend().to_string().contains("NEW WINDOW"));
@@ -3021,6 +3077,7 @@ fn single_click_matrix_create_cells_and_dual_form_mouse_completion() {
         ns_x,
         ns_y,
     ));
+    app.handle_event(mouse_ev(MouseEventKind::Up(MouseButton::Left), ns_x, ns_y));
     term.draw(|f| app.render(f))
         .expect("dualform new session draw");
     assert!(term.backend().to_string().contains("NEW SESSION"));

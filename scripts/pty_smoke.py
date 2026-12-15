@@ -229,7 +229,7 @@ class PTY:
             self.assert_native_screen()
 
     def assert_mouse_restored(self):
-        for code in (b"1000", b"1002", b"1003", b"1006"):
+        for code in (b"1000", b"1002", b"1003", b"1004", b"1006"):
             enable = b"\x1b[?" + code + b"h"
             disable = b"\x1b[?" + code + b"l"
             pos = self.out.rfind(enable)
@@ -351,6 +351,69 @@ def fullscreen(sock):
         require(os.waitstatus_to_exitcode(p.status) == 0, "fullscreen quit failed")
         p.assert_restored(fullscreen=True, bracketed_paste=True)
     print("PASS default fullscreen: alternate screen + mouse capture entry/exit and termios restored")
+
+
+def desktop_flow():
+    """Drive SGR mouse reports, slash selection and cancel through the real terminal."""
+    sock = Socket()
+    try:
+        sock.run("new-session", "-d", "-s", "desk", "-n", "editor", "printf 'EDITOR_READY\\n'; sleep 90")
+        sock.run("new-window", "-d", "-t", "desk", "-n", "build", "printf 'BUILD_READY\\n'; sleep 90")
+
+        def state():
+            return sock.run("list-panes", "-a", "-F", "#{window_id} #{pane_id} #{pane_pid} #{pane_width}")
+
+        before = state()
+        with PTY([str(JM), "-L", sock.name]) as p:
+            def shown(text):
+                p.until(lambda: text in p.screen.text(), f"missing {text!r} on desktop")
+
+            def position(text):
+                shown(text)
+                rows = p.screen.text().splitlines()
+                return next((line.index(text) + 2, i + 1) for i, line in enumerate(rows) if text in line)
+
+            def mouse(x, y, button=0, release=False):
+                suffix = "m" if release else "M"
+                os.write(p.fd, f"\x1b[<{button};{x};{y}{suffix}".encode())
+
+            shown("EDITOR_READY")
+            p.send("/")
+            x, y = position("/split")
+            mouse(x, y, button=35)
+            shown("Arrange panes")
+            mouse(x, y)
+            os.write(p.fd, b"\x1b[O")  # Terminal lost focus mid-press.
+            mouse(x, y, release=True)
+            p.read(.15)
+            require("Arrange panes" in p.screen.text(), "focus loss committed a command")
+            mouse(x, y)
+            mouse(x, y, release=True)
+            shown("Choose target")
+            p.send("\r")
+            shown("Apply & Enter")
+            os.write(p.fd, b"\x1b[B")
+            shown("BUILD_READY")
+            p.send(" ")
+            shown("#2")
+            p.send("/expose\r")
+            shown("Mission Control")
+            p.send(" ")
+            shown("Quick Look · Read only")
+            p.send("\x1b")
+            shown("Mission Control")
+            p.send("\x1b")
+            shown("Apply & Enter")
+            shown("#2")
+            p.send("\x1b")
+            shown("Window Preview")
+            require(before == state(), "preview or cancelled draft changed tmux")
+            p.send("/quit\r")
+            p.wait_exit()
+            p.assert_restored(fullscreen=True, bracketed_paste=True)
+        print("PASS desktop: slash hover, focus cancel, mouse commit, nested views and draft cancellation")
+    finally:
+        sock.cleanup()
 
 
 def paste(sock, fullscreen=True):
@@ -585,7 +648,8 @@ def config_file(sock):
         )
         with PTY(["/bin/sh", "-c", command], prefix=prefix) as p:
             p.text("JustMux")
-            p.text(">_ codex")
+            # Style changes may split the label across several ANSI sequences.
+            p.until(lambda: ">_ codex" in p.screen.text(), "Codex theme label missing")
             require("JM_CONFIG_HISTORY" in p.screen.text(), "config inline mode overwrote terminal history")
             p.assert_native_screen()
             p.send("\x1b")
@@ -595,7 +659,8 @@ def config_file(sock):
 
         with PTY([str(JM), "--config", str(cfg_path), "--fullscreen", "-L", sock.name]) as p:
             p.text("JustMux")
-            p.text(">_ codex")
+            # Style changes may split the label across several ANSI sequences.
+            p.until(lambda: ">_ codex" in p.screen.text(), "Codex theme label missing")
             require(b"\x1b[?1049h" in p.out, "--fullscreen did not override config.toml screen_mode = inline")
             p.send("\x1b")
             p.wait_exit()
@@ -677,6 +742,7 @@ def main():
         inline_terminal(sock)
         inline_bottom(sock)
         fullscreen(sock)
+        desktop_flow()
         paste(sock)
         paste(sock, fullscreen=False)
         external(sock)

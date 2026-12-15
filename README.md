@@ -28,6 +28,16 @@ jm
 
 ---
 
+## Start with `/`
+
+1. Press `/` or click the empty Home input. Type `sp` and highlight `/split` with the arrows, mouse wheel or pointer. Wide terminals show the target and a diagram. Click a command or press Enter to continue.
+2. Choose the editor window and click **Arrange** or press Enter. In the single-tile draft, use Up/Down to preview a build window and press Space or click its row to add it on the right. For a source with multiple panes, choose the pane to move.
+3. Drag the divider to adjust the ratio. Press `/` in Split Studio to look up a command and Esc to return to the draft. Enter applies the draft and opens tmux. Moving the last pane closes the source window.
+
+Hover over a Home window row for a thumbnail. Right-click for commands with their slash equivalents. Drag a single-pane window to the edge of another preview to see the proposed layout. Release to edit the draft or press Esc to cancel. List reordering, moving between sessions and resizing in `/layout` still take effect immediately.
+
+Press Space on Home or in `/expose` for read-only Quick Look. Use arrows or scroll to browse, Esc to return and Enter or double-click to open. In Exposé, mark windows with `m` or Ctrl+click, extend with Shift+click, and clear with `M`. Press `g` to stage a group of two to four distinct single-pane windows. Use the keyboard if your terminal intercepts modified clicks.
+
 ## Why tmux users switch to `jm` in 5 minutes
 
 We all love tmux's persistence—until real life gets messy:
@@ -37,7 +47,7 @@ We all love tmux's persistence—until real life gets messy:
 - **"Can I type straight into a background pane without even leaving the dashboard?"**
   Click **`[⌨ PIP]`** on the top IDE menubar (or **`[⌨]`** on any preview card / Exposé tile, or press **`i`** in `/expose`) to enter **Live PIP direct type-through**: type commands, paste text, or send `Ctrl+C` straight into the pane at 80ms refresh while watching it respond live—then hit **`Esc`** to step right back out (or click **`[Send Esc]`** to forward a literal Escape).
 - **"Splitting, resizing, and arranging panes shouldn't feel like origami."**
-  Skip chaining `Ctrl+b %`, `Ctrl+b "`, `Ctrl+b Alt+1..5`, and `Ctrl+b z`. **Drag any window** onto the **Left / Right / Top / Bottom edge dock zones** of a preview card, Split Studio tile, or Exposé tile to dock-split on the spot—or drag **Split Sashes** directly with your mouse! Open **`/split`** to stage or **edit existing multi-pane windows** (`50/50 · 70/30 · 30/70` ratios, quick grid presets, **`y` broadcast sync**, **`b` break-out**), or **`/layout`** for visual layout cards and live pane resizing.
+  Skip chaining `Ctrl+b %`, `Ctrl+b "`, `Ctrl+b Alt+1..5`, and `Ctrl+b z`. **Drag any window** onto the **Left / Right / Top / Bottom edge dock zones** of a preview card, Split Studio tile, or Exposé tile to preview and stage a split—or drag **Split Sashes** directly with your mouse! Open **`/split`** to stage or **edit existing multi-pane windows** (`50/50 · 70/30 · 30/70` ratios, quick grid presets, **`y` broadcast sync**, **`b` break-out**), or **`/layout`** for visual layout cards and live pane resizing.
 - **"Why are there dotted borders around my tmux screen, or how do I save my whole dev setup?"**
   Open **`/clients`** to see every attached client's resolution and hit **`d`** (or **`o`**) to detach stale/smaller clients in one keystroke (or pick **Attach Read-Only** to observe safely). Use **`/buffers`** to browse, copy, and paste tmux paste buffers, and **`/snapshot`** to save and restore multi-session layouts (windows, pane directories, titles, layouts, and sync state) as clean TOML templates.
 - **"I'm mid-prompt inside Vim, Claude Code, Codex CLI, or agy—I don't want to quit just to hop windows."**
@@ -58,7 +68,7 @@ Type `/split` (or tab to `[ ◫ Split ]` on Home) to stage up to **2 columns × 
 </div>
 
 - **Slice visually, edit existing layouts, or pick presets:** Pick any pane tile with **`1`–`4`**, **`Tab`**, or a **mouse click**; split sideways with **`h`** (`|`), vertically with **`v`** (`-`), transpose with **`t`**, cycle split ratios with **`p`** (`50/50 · 70/30 · 30/70`) or fine-tune ±5% with **`[`/`]`**, cycle quick grid presets with **`g`** (`1×2`, `2×1`, `Main+2`, `2×2`), remove a tile with **`x`**, or reset with **`r`**. Opening `/split` on a window that already has 2–4 panes loads its real layout for visual editing—including **`b`** to break a pane out into its own window!
-- **Fill panes with real running windows & broadcast safely:** Arrow up/down (or click any row) to pour existing windows into the active tile—or keep `+ New shell` for a fresh terminal. Already-placed windows **never get stolen accidentally** while browsing; press **`Space`** or **click** to swap tiles, and press **`y`** to toggle **`synchronize-panes`** (with a bright warning banner whenever broadcast input is active).
+- **Fill panes with real running windows & broadcast safely:** Browse candidates with the arrows and click a row to place a window—or keep `+ New shell` for a fresh terminal. Already-placed windows **never get stolen accidentally** while browsing; press **`Space`** or **click** to swap tiles, and press **`y`** to toggle **`synchronize-panes`** (with a bright warning banner whenever broadcast input is active).
 - **Scroll live ANSI previews right inside the tiles:** Catch up on logs via mouse wheel hover, **`PgUp`/`PgDn`**, **`Home`/`End`**, or **`Ctrl+U`/`Ctrl+D`**.
 - **Zero-regret preview:** Press **`Enter`** (or click `[Enter] Apply & Enter`) and JustMux runs native `join-pane` / `split-window` / `resize-pane`, **focuses the exact pane you highlighted** (`#3 ★`), and puts you right inside tmux. Press **`Esc`** to back out with zero changes.
 
@@ -66,7 +76,7 @@ Type `/split` (or tab to `[ ◫ Split ]` on Home) to stage up to **2 columns × 
 
 ### 2. Desktop-grade terminal GUI & zero-memorization tmux controller
 
-JustMux feels like a native IDE right inside your terminal—with a **Top IDE Menubar** (`[⌂ Studio]` · `[⊞ Expose]` · `[◫ Split]` · `[▦ Layout]` · `[≡ Menu ▾]` on the left; live activity **Sparkline**, `[⌨ PIP]`, `[🎨]`, 1-click `[中/EN]`, `[⚙]`, and `[⏏]` on the right), full desktop mouse gestures, and a searchable **`/`** palette (`↓` or `Ctrl+P` anywhere):
+JustMux feels like a native IDE right inside your terminal—with a **Top IDE Menubar** (`[⌂ Studio]` · `[⊞ Expose]` · `[◫ Split]` · `[▦ Layout]` · `[≡ Menu ▾]` on the left; live activity **Sparkline**, `[⌨ PIP]`, `[🎨]`, 1-click `[中/EN]`, `[⚙]`, and `[⏏]` on the right), full desktop mouse gestures, and a searchable **`/`** palette (`↓` or `Ctrl+P` on an empty Home prompt, `Ctrl+K` outside text inputs):
 
 <div align="center">
   <img src="assets/slash-palette.png" alt="JustMux searchable slash-command palette in Claude Warmth theme" width="90%" />
@@ -91,6 +101,15 @@ JustMux feels like a native IDE right inside your terminal—with a **Top IDE Me
   - **`/popup` & `/kill-server`** — Launch a native floating scratchpad shell (tmux 3.2+), or cleanly stop the tmux server behind a strict `yes` confirmation card.
 - **`@` target autocomplete & natural phrases:** Type `@`, `/kill @`, `/rename @`, `/split @`, or `/layout @` to target `@session`, `@session:window`, or `@session:window.pane`, or type plain phrases like `expose`, `mission control`, `zoom`, `break pane`, `sync panes`, `detach others`, `clients`, `buffers`, `save workspace`, `restore workspace`, `reload tmux`, or `popup`—and destructive actions always pause on an explicit `yes` Approval Card.
 - **Tucked-away Easter eggs:** Try `/codex`, `/claude`, `/antigravity`, `/vibe`, or hit `Ctrl+b` on the home screen for a quiet nod to muscle memory.
+
+---
+
+### Finding commands and reviewing changes
+
+- Try `/分屏`, `/改名`, or `/保存布局` and press `Tab` to complete the English command. A Chinese name without a slash still selects a session. Scroll `/help` with the arrow keys, Page Up/Down, Home/End, or the mouse wheel. Lists retain `Ctrl+P` for the previous item.
+- To keep a shared window running elsewhere, remove only the current session’s link in the window menu. Terminating it closes every listed link. If links change during confirmation, review the target again.
+- In `/snapshot`, verify the selected file path before confirming deletion. Replacing an existing file requires `yes`. Press `r` after external edits. New sessions regain the saved active window. Existing sessions retain their focus. Page Up/Down scroll through restore details.
+- In `/split`, Esc discards a draft before you apply it. After Enter, tmux runs the layout steps in sequence. If a later step fails, review the current layout before retrying. Completed steps may remain in effect.
 
 ---
 
@@ -175,10 +194,10 @@ Then press **`Ctrl+b` → `j`** from inside *any* program or shell:
 | Apply layout presets & resize panes live | `/layout` (`1-5` presets · `←→↑↓` or drag sash to resize · `+/-` step · `z` zoom · `s` sync) |
 | Scroll, select, search, copy & log previews | Scrollbar / Wheel / `PgUp`/`PgDn` · **Drag-Select** copy · `[`/`]` switch panes · `f` search (`n`/`N`) · `y` copy · `[Log]`/`[Pipe]` |
 | Fix dotted borders / manage clients | `/clients` (`d`/`o` detach other clients · `x`/`Enter` detach selected · `K` kill-server) |
-| Browse paste buffers & workspace snapshots | `/buffers` (`Enter` paste · `y` copy · `n` new · `x` del) · `/snapshot` (`n` save · `Enter` restore · `x` del) |
+| Browse paste buffers & workspace snapshots | `/buffers` (`Enter` paste · `y` copy · `n` new · `x` del) · `/snapshot` (`n` save · `Enter` restore · `x` then `Enter` delete · `r` refresh) |
 | Open a floating scratchpad terminal | `/popup` (tmux 3.2+) |
 | Switch Home Studio view | `Shift+Tab` (`Command & @Jump` / `Live Radar` / `Quick Launch`) |
-| Open command palette anywhere | `/` · `↓` · `Ctrl+P` · `Ctrl+K` (outside text inputs) · click `[≡ Menu ▾]` |
+| Open command palette | `/` · `↓` or `Ctrl+P` on an empty Home prompt · `Ctrl+K` (outside text inputs) · click `[≡ Menu ▾]` |
 | Switch colors, language & `tmux.conf` comfort | `Ctrl+T` / `[🎨]` · click `[中/EN]` · `/theme` · `/config` (`s` saves; includes `live_stream`, `tmux_*` & `[Reload]`) |
 | Detach vs leave JustMux | Click `[⏏]` / `[ ⏏ Detach ]` or `/exit` (detach tmux client) · `/quit` or `Esc` (exit `jm`) |
 

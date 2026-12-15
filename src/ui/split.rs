@@ -67,6 +67,14 @@ pub struct SplitWindowRowView {
     pub is_new_shell: bool,
 }
 
+/// Read-only preview of the candidate under the selector cursor.
+#[derive(Debug, Clone)]
+pub struct SplitCandidateView<'a> {
+    pub title: String,
+    pub detail: String,
+    pub preview_lines: &'a [String],
+}
+
 /// View model for the interactive 2x2 Split Studio (`super::SubviewContent::Split`).
 #[derive(Debug, Clone)]
 pub struct SplitStudioView<'a> {
@@ -90,6 +98,9 @@ pub struct SplitStudioView<'a> {
     pub editing_existing: bool,
     pub window_rows: &'a [SplitWindowRowView],
     pub window_cursor: usize,
+    pub candidate: Option<SplitCandidateView<'a>>,
+    pub guide: &'a [String],
+    pub choosing_pane: bool,
     pub hovered_sash: Option<SashId>,
     pub dragging_sash: Option<SashId>,
     pub hovered_dock: Option<(usize, DockZone)>,
@@ -170,10 +181,32 @@ pub(super) fn render_subview_split(
     let toolbar_hits = render_split_toolbar(frame, toolbar_area, studio, theme);
 
     render_horizontal_divider_line(frame, rule_area, theme);
-    let (left_band, hydra_box) = split_lower_band_for_hydra(lower_band);
-    let list_rect = render_split_window_list(frame, left_band, studio, theme);
-    let hydra_rendered =
-        render_hydra_emblem_if_some(frame, hydra_box, emblem_step, emblem_mode, theme);
+    let (guide_area, choice_area) = if studio.guide.is_empty() {
+        (Rect::default(), lower_band)
+    } else {
+        let count = u16::try_from(studio.guide.len())
+            .unwrap_or(u16::MAX)
+            .min(5)
+            .min(lower_band.height.saturating_sub(3));
+        let [guide, choices] =
+            Layout::vertical([Constraint::Length(count), Constraint::Min(3)]).areas(lower_band);
+        (guide, choices)
+    };
+    render_split_guide(frame, guide_area, studio, theme);
+    let (list_rect, hydra_rendered) = if studio.candidate.is_some() && choice_area.width >= 76 {
+        let [choices, preview] =
+            Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+                .areas(choice_area);
+        let list = render_split_window_list(frame, choices, studio, theme);
+        render_split_candidate(frame, preview, studio, theme);
+        (list, false)
+    } else {
+        let (left_band, hydra_box) = split_lower_band_for_hydra(choice_area);
+        let list = render_split_window_list(frame, left_band, studio, theme);
+        let rendered =
+            render_hydra_emblem_if_some(frame, hydra_box, emblem_step, emblem_mode, theme);
+        (list, rendered)
+    };
 
     WorkspaceSubviewLayout {
         list_rect: Some(list_rect),
@@ -194,6 +227,14 @@ pub(super) fn render_compact_split_studio(
     if area.width < 12 || area.height < 5 {
         return WorkspaceSubviewLayout::default();
     }
+    let area = if !studio.guide.is_empty() && area.height >= 6 {
+        let [guide, content] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(5)]).areas(area);
+        render_split_guide(frame, guide, studio, theme);
+        content
+    } else {
+        area
+    };
     let mut slot_hits = Vec::new();
     let mut sash_hits = Vec::new();
     let (list_rect, toolbar_hits) = if area.width >= 54 && area.height >= 7 {
@@ -826,6 +867,80 @@ fn render_split_toolbar(
     hits
 }
 
+fn render_split_guide(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    studio: &SplitStudioView<'_>,
+    theme: Theme,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let lines: Vec<Line<'static>> = studio
+        .guide
+        .iter()
+        .enumerate()
+        .skip(usize::from(area.height == 1 && studio.guide.len() > 1))
+        .map(|(index, line)| {
+            Line::from(Span::styled(
+                truncate_to_width(&theme.adapt(line), usize::from(area.width)),
+                theme.style(if index == 0 {
+                    theme.accent
+                } else {
+                    theme.warning
+                }),
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_split_candidate(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    studio: &SplitStudioView<'_>,
+    theme: Theme,
+) {
+    let Some(candidate) = &studio.candidate else {
+        return;
+    };
+    if area.width < 10 || area.height < 3 {
+        return;
+    }
+    let title = format!(" {} ", theme.tr("Candidate preview", "候选预览"));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(if theme.ascii {
+            BorderType::Plain
+        } else {
+            BorderType::Rounded
+        })
+        .border_style(theme.style(theme.secondary))
+        .title(Span::styled(title, theme.style(theme.secondary)));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![Line::from(Span::styled(
+        truncate_to_width(&theme.adapt(&candidate.title), usize::from(inner.width)),
+        theme.style(theme.text).add_modifier(Modifier::BOLD),
+    ))];
+    if inner.height > 2 {
+        lines.push(Line::from(Span::styled(
+            truncate_to_width(&theme.adapt(&candidate.detail), usize::from(inner.width)),
+            theme.style(theme.muted),
+        )));
+    }
+    let available = usize::from(inner.height).saturating_sub(lines.len());
+    let start = candidate.preview_lines.len().saturating_sub(available);
+    for line in &candidate.preview_lines[start..] {
+        lines.push(parse_ansi_preview_line(
+            line,
+            usize::from(inner.width),
+            theme,
+        ));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn render_split_window_list(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -842,14 +957,28 @@ fn render_split_window_list(
         return area;
     };
 
-    let heading = if zh {
+    let heading = if studio.choosing_pane {
+        theme
+            .tr(
+                "Choose source pane · Enter/Space selects · Esc back",
+                "选择来源窗格 · Enter/Space 选择 · Esc 返回",
+            )
+            .to_owned()
+    } else if studio.slot_count == 1 {
+        theme
+            .tr(
+                "Place alongside · Click / Space · h/v direction",
+                "选择并排窗口 · 点击 / Space · h/v 方向",
+            )
+            .to_owned()
+    } else if zh {
         format!(
-            "为窗格 #{} 选择填充窗口 ({}/4 格 · 点击或 ↑↓/Space 分配)",
+            "为窗格 #{} 选择窗口 · 点击或 ↑↓/Space · {}/4 格",
             studio.selected_ordinal, studio.slot_count
         )
     } else {
         format!(
-            "Fill Pane #{} with window ({}/4 panes · Click or ↑↓/Space)",
+            "Fill Pane #{} · Click or ↑↓/Space · {}/4 panes",
             studio.selected_ordinal, studio.slot_count
         )
     };
@@ -1069,6 +1198,9 @@ mod tests {
                             editing_existing: false,
                             window_rows: &window_rows,
                             window_cursor: 0,
+                            candidate: None,
+                            guide: &[],
+                            choosing_pane: false,
                             hovered_sash: None,
                             dragging_sash: None,
                             hovered_dock: None,
@@ -1351,6 +1483,9 @@ mod tests {
             editing_existing: false,
             window_rows: &window_rows,
             window_cursor: 0,
+            candidate: None,
+            guide: &[],
+            choosing_pane: false,
             hovered_sash: None,
             dragging_sash: None,
             hovered_dock: None,
@@ -1535,6 +1670,9 @@ mod tests {
                             editing_existing: false,
                             window_rows: &window_rows,
                             window_cursor: 0,
+                            candidate: None,
+                            guide: &[],
+                            choosing_pane: false,
                             hovered_sash: None,
                             dragging_sash: None,
                             hovered_dock: None,
@@ -1675,6 +1813,9 @@ mod tests {
             editing_existing,
             window_rows: &window_rows,
             window_cursor: 0,
+            candidate: None,
+            guide: &[],
+            choosing_pane: false,
             hovered_sash: None,
             dragging_sash: None,
             hovered_dock: None,
@@ -1837,6 +1978,9 @@ mod tests {
             editing_existing: false,
             window_rows: &window_rows,
             window_cursor: 0,
+            candidate: None,
+            guide: &[],
+            choosing_pane: false,
             hovered_sash: Some(SashId::SplitNode(0)),
             dragging_sash: Some(SashId::SplitNode(0)),
             hovered_dock: Some((2, DockZone::Right)),

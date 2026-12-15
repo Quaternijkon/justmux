@@ -103,6 +103,48 @@ impl TmuxClient {
             Err(self.map_error(args.first().copied().unwrap_or("command"), &o))
         }
     }
+    /// Validate session/window links inside the same tmux command queue as the
+    /// mutation. A bare @id can resolve through another session after unlinking.
+    fn checked_window_links(
+        &self,
+        links: &[(&SessionId, &WindowId)],
+        args: &[&str],
+    ) -> TmuxResult<()> {
+        const MISSING: &str = "JUSTMUX_WINDOW_LINK_MISSING";
+        let mut action = args
+            .iter()
+            .map(|arg| shell_single_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let missing = format!("display-message -p {MISSING}");
+        let Some((first, rest)) = links.split_first() else {
+            return self.checked(args).map(|_| ());
+        };
+        for (session, window) in rest.iter().rev() {
+            let target = format!("{session}:{window}");
+            let condition = format!("#{{==:#{{session_id}}:#{{window_id}},{target}}}");
+            action = format!(
+                "if-shell -F -t {} {} {} {}",
+                shell_single_quote(&target),
+                shell_single_quote(&condition),
+                shell_single_quote(&action),
+                shell_single_quote(&missing),
+            );
+        }
+        let target = format!("{}:{}", first.0, first.1);
+        let condition = format!("#{{==:#{{session_id}}:#{{window_id}},{target}}}");
+        let output = self.checked(&[
+            "if-shell", "-F", "-t", &target, &condition, &action, &missing,
+        ])?;
+        if String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line == MISSING)
+        {
+            Err(TmuxError::WindowNotFound)
+        } else {
+            Ok(())
+        }
+    }
     fn checked_with_stdin(&self, args: &[&str], stdin_data: &[u8]) -> TmuxResult<Output> {
         let o = self.run_with_stdin(args, stdin_data)?;
         if o.status.success() {
@@ -369,6 +411,10 @@ impl Tmux for TmuxClient {
         }
         parser::parse_windows(&self.list_with(&a)?)
     }
+    fn select_window(&self, session: &SessionId, window: &WindowId) -> TmuxResult<()> {
+        self.checked(&["select-window", "-t", &format!("{session}:{window}")])
+            .map(|_| ())
+    }
     fn new_window(
         &self,
         session: &SessionId,
@@ -411,6 +457,75 @@ impl Tmux for TmuxClient {
     fn kill_window(&self, id: &WindowId) -> TmuxResult<()> {
         self.checked(&["kill-window", "-t", id.as_str()])
             .map(|_| ())
+    }
+    fn kill_window_link(&self, session: &SessionId, window: &WindowId) -> TmuxResult<()> {
+        self.checked_window_links(
+            &[(session, window)],
+            &["kill-window", "-t", &format!("{session}:{window}")],
+        )
+    }
+    fn unlink_window_link(&self, session: &SessionId, window: &WindowId) -> TmuxResult<()> {
+        // Deliberately omit -k. tmux refuses to remove the last link, even if
+        // another client removed a link after the confirmation was displayed.
+        self.checked_window_links(
+            &[(session, window)],
+            &["unlink-window", "-t", &format!("{session}:{window}")],
+        )
+    }
+    fn move_window_link(
+        &self,
+        session: &SessionId,
+        window: &WindowId,
+        target_session: &SessionId,
+    ) -> TmuxResult<()> {
+        self.checked_window_links(
+            &[(session, window)],
+            &[
+                "move-window",
+                "-d",
+                "-s",
+                &format!("{session}:{window}"),
+                "-t",
+                &format!("{target_session}:"),
+            ],
+        )
+    }
+    fn swap_window_links(
+        &self,
+        source_session: &SessionId,
+        source: &WindowId,
+        target_session: &SessionId,
+        target: &WindowId,
+    ) -> TmuxResult<()> {
+        self.checked_window_links(
+            &[(source_session, source), (target_session, target)],
+            &[
+                "swap-window",
+                "-d",
+                "-s",
+                &format!("{source_session}:{source}"),
+                "-t",
+                &format!("{target_session}:{target}"),
+            ],
+        )
+    }
+    fn link_window_link(
+        &self,
+        session: &SessionId,
+        window: &WindowId,
+        target_session: &SessionId,
+    ) -> TmuxResult<()> {
+        self.checked_window_links(
+            &[(session, window)],
+            &[
+                "link-window",
+                "-d",
+                "-s",
+                &format!("{session}:{window}"),
+                "-t",
+                &format!("{target_session}:"),
+            ],
+        )
     }
     fn move_window(&self, source: &WindowId, target_session: &SessionId) -> TmuxResult<()> {
         let target = format!("{target_session}:");

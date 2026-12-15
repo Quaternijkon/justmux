@@ -295,6 +295,7 @@ pub struct SnapshotRowView {
 /// View model for `SubviewContent::Snapshots` (`/snapshot`).
 #[derive(Debug, Clone)]
 pub struct SnapshotsView<'a> {
+    pub pending_delete: bool,
     pub snapshots: &'a [SnapshotRowView],
     pub selected: usize,
     pub tree_preview: &'a [String],
@@ -2837,9 +2838,9 @@ pub(super) fn render_subview_snapshots(
         .border_style(theme.style(theme.secondary))
         .title(Line::from(Span::styled(
             if zh {
-                " 已保存快照 "
+                " 已保存快照 · r 刷新 "
             } else {
-                " Saved Snapshots "
+                " Saved Snapshots | r refresh "
             },
             theme.style(theme.secondary).add_modifier(Modifier::BOLD),
         )));
@@ -2903,6 +2904,7 @@ pub(super) fn render_subview_snapshots(
     let tree_inner = tree_block.inner(preview_rect);
     frame.render_widget(tree_block, preview_rect);
 
+    let mut snapshot_scroll = 0;
     if view.tree_preview.is_empty() {
         frame.render_widget(
             Paragraph::new(if zh {
@@ -2914,15 +2916,10 @@ pub(super) fn render_subview_snapshots(
             tree_inner,
         );
     } else {
-        let inner_h = usize::from(tree_inner.height);
-        let max_scroll = view.tree_preview.len().saturating_sub(inner_h);
-        let offset = view.preview_scroll.min(max_scroll);
         let lines: Vec<Line<'static>> = view
             .tree_preview
             .iter()
-            .skip(offset)
-            .take(inner_h)
-            .map(|raw| {
+            .flat_map(|raw| {
                 let adapted = theme.adapt(raw);
                 let trimmed = adapted.trim_start();
                 let style = if !raw.starts_with(' ')
@@ -2936,13 +2933,25 @@ pub(super) fn render_subview_snapshots(
                 } else {
                     theme.style(theme.text)
                 };
-                Line::from(Span::styled(
-                    truncate_to_width(&adapted, usize::from(tree_inner.width)),
-                    style,
-                ))
+                let indent = adapted
+                    .chars()
+                    .take_while(|ch| *ch == ' ')
+                    .count()
+                    .min(usize::from(tree_inner.width / 4));
+                let width = tree_inner
+                    .width
+                    .saturating_sub(u16::try_from(indent).unwrap_or(0));
+                wrap_description(trimmed, width)
+                    .into_iter()
+                    .map(move |line| {
+                        Line::from(Span::styled(format!("{}{line}", " ".repeat(indent)), style))
+                    })
             })
             .collect();
-        frame.render_widget(Paragraph::new(lines), tree_inner);
+        let max_scroll = lines.len().saturating_sub(usize::from(tree_inner.height));
+        let offset = u16::try_from(view.preview_scroll.min(max_scroll)).unwrap_or(u16::MAX);
+        snapshot_scroll = usize::from(offset);
+        frame.render_widget(Paragraph::new(lines).scroll((offset, 0)), tree_inner);
     }
 
     let pills = [
@@ -2960,17 +2969,23 @@ pub(super) fn render_subview_snapshots(
         },
         ToolbarPill {
             action: ControllerAction::RestoreSnapshot,
-            full: if zh {
-                " [Enter] 恢复布局 "
-            } else {
-                " [Enter] Restore "
+            full: match (view.pending_delete, zh) {
+                (true, true) => " [Enter] 确认删除 ",
+                (true, false) => " [Enter] Confirm deletion ",
+                (false, true) => " [Enter] 恢复 ",
+                (false, false) => " [Enter] Restore ",
             },
-            short: if zh {
-                "[Enter] 恢复"
-            } else {
-                "[Enter] Restore"
+            short: match (view.pending_delete, zh) {
+                (true, true) => "[Enter] 删除",
+                (true, false) => "[Enter] Delete",
+                (false, true) => "[Enter] 恢复",
+                (false, false) => "[Enter] Restore",
             },
-            color: theme.success,
+            color: if view.pending_delete {
+                theme.warning
+            } else {
+                theme.success
+            },
             enabled: has_any,
             emphasized: has_any,
         },
@@ -2988,6 +3003,7 @@ pub(super) fn render_subview_snapshots(
     WorkspaceSubviewLayout {
         list_rect: Some(list_inner),
         preview_area: Some(preview_rect),
+        snapshot_scroll: Some(snapshot_scroll),
         controller_hits,
         ..WorkspaceSubviewLayout::default()
     }
@@ -3011,14 +3027,30 @@ pub(super) fn render_compact_snapshots(
     .areas(area);
     frame.render_widget(
         Paragraph::new(if zh {
-            format!("工作区快照 ({})", view.snapshots.len())
+            format!("工作区快照 ({}) · r 刷新", view.snapshots.len())
         } else {
-            format!("Snapshots ({})", view.snapshots.len())
+            format!("Snapshots ({}) | r refresh", view.snapshots.len())
         })
         .style(theme.style(theme.accent).add_modifier(Modifier::BOLD)),
         head,
     );
-    if !view.snapshots.is_empty() {
+    let mut snapshot_scroll = 0;
+    if view.status_note.is_some() {
+        let note = view.status_note.unwrap_or_default();
+        let mut details = vec![note.to_owned()];
+        details.extend(
+            view.tree_preview
+                .iter()
+                .filter(|line| line.as_str() != note)
+                .cloned(),
+        );
+        let lines = wrap_description(&theme.adapt(&details.join("\n")), list_area.width);
+        let max_scroll = lines.len().saturating_sub(usize::from(list_area.height));
+        let offset = u16::try_from(view.preview_scroll.min(max_scroll)).unwrap_or(u16::MAX);
+        snapshot_scroll = usize::from(offset);
+        let lines = lines.into_iter().map(Line::from).collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(lines).scroll((offset, 0)), list_area);
+    } else if !view.snapshots.is_empty() {
         let clamped = view.selected.min(view.snapshots.len() - 1);
         let items = build_snapshot_list_items(view.snapshots, clamped, list_area.width, theme);
         let mut state = ListState::default();
@@ -3036,16 +3068,27 @@ pub(super) fn render_compact_snapshots(
         },
         ToolbarPill {
             action: ControllerAction::RestoreSnapshot,
-            full: "[Enter] Restore",
+            full: match (view.pending_delete, zh) {
+                (true, true) => "[Enter] 删除",
+                (true, false) => "[Enter] Delete",
+                (false, true) => "[Enter] 恢复",
+                (false, false) => "[Enter] Restore",
+            },
             short: "[Enter]",
-            color: theme.success,
+            color: if view.pending_delete {
+                theme.warning
+            } else {
+                theme.success
+            },
             enabled: !view.snapshots.is_empty(),
             emphasized: true,
         },
     ];
     let hits = render_controller_toolbar(frame, bar, &pills, theme);
     WorkspaceSubviewLayout {
-        list_rect: Some(list_area),
+        list_rect: view.status_note.is_none().then_some(list_area),
+        preview_area: view.status_note.is_some().then_some(list_area),
+        snapshot_scroll: Some(snapshot_scroll),
         controller_hits: hits,
         ..WorkspaceSubviewLayout::default()
     }
@@ -4857,6 +4900,7 @@ mod tests {
             32,
             aurora,
             SubviewContent::Snapshots(SnapshotsView {
+                pending_delete: false,
                 snapshots: &snapshots,
                 selected: 0,
                 tree_preview: &tree_lines,
@@ -4880,6 +4924,7 @@ mod tests {
             32,
             ascii_nc,
             SubviewContent::Snapshots(SnapshotsView {
+                pending_delete: false,
                 snapshots: &snapshots,
                 selected: 0,
                 tree_preview: &tree_lines,
